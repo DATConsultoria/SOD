@@ -416,7 +416,7 @@ function openPdfTransform(){
   closePanel({all:true,restore:false});
   pdfOrders=[];
   openPanel('Transformar PDF em planilhas',`<div class="import-section">
-    <p>Gere uma planilha por pedido a partir de um PDF no modelo Mundo dos Cosméticos.</p>
+    <p>Converta pedidos de venda ou bonificação no modelo Mundo dos Cosméticos.</p>
     <form id="pdf-transform-form">
       <fieldset class="pdf-transform-fields">
         <div class="field"><label for="pdf-transform-mode">Conferência dos produtos</label>
@@ -426,7 +426,8 @@ function openPdfTransform(){
           <small id="pdf-catalog-hint" class="muted"></small></div>
         <div class="field"><label for="pdf-transform-file">PDF de pedidos</label>
           <input id="pdf-transform-file" type="file" accept="application/pdf,.pdf" required></div>
-        <button class="btn btn-primary" type="submit">${icon('file')}Gerar planilhas</button>
+        <label class="check-option"><input name="homologacao" type="checkbox" checked>Homologação · conferir antes de baixar</label>
+        <button class="btn btn-primary" type="submit">${icon('file')}Conferir PDF</button>
       </fieldset>
     </form>
     <p id="pdf-transform-status" class="subtext gap-top" role="status" aria-live="polite"></p>
@@ -436,6 +437,7 @@ function openPdfTransform(){
 }
 function updatePdfTransformForm(form){
   const payot=form.elements.mode.value==='payot';
+  form.querySelector('button[type="submit"]').textContent=form.elements.homologacao.checked?'Conferir PDF':'Gerar planilhas';
   const saved=window.sodPdfTransform?.savedPayotProducts(state.data.products||[]).length||0;
   const input=form.querySelector('#pdf-catalog-file');
   form.querySelector('#pdf-catalog-field').hidden=!payot;
@@ -454,6 +456,7 @@ async function transformPdfFile(form){
   const converter=window.sodPdfTransform, status=$('#pdf-transform-status'),results=$('#pdf-transform-results');
   const payot=form.elements.mode.value==='payot';
   const catalogFile=payot?form.querySelector('#pdf-catalog-file').files[0]:null;
+  const homologacao=form.elements.homologacao.checked;
   const products=state.data.products||[];
   pdfOrders=[];
   results.replaceChildren();
@@ -473,15 +476,23 @@ async function transformPdfFile(form){
     const items=pdfOrders.flatMap(order=>order.items);
     const pending=items.filter(item=>item.payotIssue);
     const uniqueIssues=new Map(pending.map(item=>[`${item.ean} ${item.payotIssue}`,item]));
-    status.textContent=`${orders.length} ${orders.length===1?'pedido identificado':'pedidos identificados'} · ${items.length} produtos${payot?` · ${items.length-pending.length} conferidos · ${pending.length} pendentes`:''}.`;
+    const bonusCount=orders.filter(order=>order.modality==='bonus').length;
+    status.textContent=`${homologacao?'Homologação · ':''}${orders.length} ${orders.length===1?'pedido identificado':'pedidos identificados'} · ${orders.length-bonusCount} de venda · ${bonusCount} de bonificação · ${items.length} produtos${payot?` · ${items.length-pending.length} conferidos · ${pending.length} pendentes`:''}.`;
     results.innerHTML=`${pending.length?`<details class="notice info"><summary>Ver divergências do catálogo</summary>
       <p>Os itens pendentes ficam com o Código Payot em branco. Corrija o catálogo e gere as planilhas novamente.</p>
       <ul>${[...uniqueIssues.values()].map(item=>`<li><strong>${esc(item.description)}</strong> (${esc(item.ean)})<br>${esc(item.payotIssue)}</li>`).join('')}</ul></details>`:''}
-      <button class="btn btn-primary gap-top" type="button" data-action="download-all-pdf">${icon('download')}Baixar todas em ZIP</button>
+      ${homologacao?'<p class="notice info gap-top">Confira os pedidos e os itens abaixo. Marque a conferência para liberar as planilhas. Esta etapa funciona no navegador, sem enviar pedidos à fila.</p><label class="check-option"><input type="checkbox" id="pdf-homologacao-confirmada">Conferi os tipos e as quantidades</label>':''}
+      <button class="btn btn-primary gap-top" type="button" data-action="download-all-pdf" ${homologacao?'disabled':''}>${icon('download')}Baixar todas em ZIP</button>
       <ul class="pdf-orders gap-top">${pdfOrders.map((order,index)=>{
         const count=order.items.filter(item=>item.payotIssue).length;
-        return `<li><div><strong>Pedido ${esc(order.reference)}</strong><span>${esc(order.client)} · ${order.items.length} ${order.items.length===1?'produto':'produtos'}${count?` · ${count} ${count===1?'pendente':'pendentes'}`:''}</span></div><button type="button" class="btn btn-small" data-action="download-pdf-order" data-index="${index}" aria-label="Baixar planilha do pedido ${esc(order.reference)}">Baixar</button></li>`;
+        const qty=order.items.reduce((sum,item)=>sum+item.qty,0);
+        const mode=order.modality==='bonus'?'Bonificação':'Venda';
+        return `<li><div><strong>Pedido ${esc(order.reference)} · ${mode}</strong><span>${esc(order.client)} · ${formatCount(order.items.length)} produtos · ${formatCount(qty)} unidades${count?` · ${count} pendentes`:''}</span>
+          ${homologacao?`<details><summary>Conferir itens</summary><ul class="pdf-item-review">${order.items.map(item=>`<li>${esc(item.description)} · EAN ${esc(item.ean)} · ${formatCount(item.qty)} un.${item.payotCode?` · Cód. Payot ${esc(item.payotCode)}`:''}</li>`).join('')}</ul></details>`:''}
+          </div><button type="button" class="btn btn-small" data-action="download-pdf-order" data-index="${index}" aria-label="Baixar planilha do pedido ${esc(order.reference)}" ${homologacao?'disabled':''}>Baixar</button></li>`;
       }).join('')}</ul>`;
+    const review=results.querySelector('#pdf-homologacao-confirmada');
+    review?.addEventListener('change',()=>results.querySelectorAll('[data-action^="download-"]').forEach(button=>{button.disabled=!review.checked;}));
   }catch(error){if(form.isConnected)status.textContent=error.message||'Não foi possível gerar as planilhas.';}
   finally{fields.disabled=false;}
 }
@@ -960,6 +971,10 @@ async function parseFile(){
       }
       if(groups.length>1&&groups.every(group=>group.delivery_date))defaults.delivery_date='';
       state.metadata={...defaults,...Object.fromEntries(Object.entries(current).filter(([,value])=>value!=='')),cnpj:current.cnpj};
+      if(parsed.items.some(item=>item.bonus_qty>0)&&parsed.items.every(item=>!item.sale_qty)){
+        state.metadata.modalities=['bonus'];
+        state.metadata.gerar_provadores_payot=false;
+      }
       if(currentCompany()?.fornecedor==='PAYOT'){
         state.metadata.client_code=current.client_code||'';
         state.metadata.client_shop=current.client_shop||'';

@@ -7,9 +7,9 @@ import {parseFile} from '../spreadsheet.mjs';
 import {analyzePayotCatalog,reconcilePayotOrders} from '../payot-catalog.mjs';
 import {prepareOrders,validate,settingsDefaults} from '../business.mjs';
 const token=(text,x,y)=>({str:text,transform:[1,0,0,1,x,y]});
-function page(reference,clientCnpj,items,total){
+function page(reference,clientCnpj,items,total,modality='COMPRA MERC.'){
  const out=[token('Número do Pedido:',187,802),token(reference,329,802),token('Data:',490,802),token('04/12/2026',524,802),
-  token('Empresa',94,771),token('2',141,771),token('CLIENTE TESTE',160,771),token('COMPRA MERC.',344,771),token('CNPJ:',468,771),token(clientCnpj,502,771),
+  token('Empresa',94,771),token('2',141,771),token('CLIENTE TESTE',160,771),token(modality,344,769),token('CNPJ:',468,771),token(clientCnpj,502,771),
   token('Cidade',94,743),token('RECIFE',142,743),token('UF',344,743),token('PE',359,743),
   token('Entrega:',466,708),token('09/12/2026',504,708),token('Cód.Barras',23,694),token('Código',76,694),token('Produto',115,694),token('Qt. Pedida',273,694),token('Vlr IPI',321,694)];
  for(let i=0;i<items.length;i++){
@@ -30,6 +30,28 @@ test('reconcilia páginas do mesmo pedido e mantém quantidade, código e identi
  assert.deepEqual(parsed.items.map(({ean,source_code,sale_qty,target_code})=>[ean,source_code,sale_qty,target_code]),[[itemA.ean,itemA.source,18,''],[itemB.ean,itemB.source,6,'']]);
  assert.deepEqual(Object.keys(unzipSync(await orderArchive(orders))),['Pedido-911422.xlsx']);
 });
+test('converte pedido bonificado em QTD BNF e preserva um pedido de venda no mesmo PDF', async()=>{
+ const orders=readPurchasePages([
+  page('911422','02786558000250',[itemA],null,'BONIFICADO'),
+  page('911422','02.786.558/0002-50',[itemB],2,'BONIFICAÇÃO'),
+  page('911423','02786558000250',[itemA],1),
+ ]);
+ assert.deepEqual(orders.map(order=>[order.reference,order.modality]),[['911422','bonus'],['911423','normal']]);
+ assert.equal(orders[0].client,'CLIENTE TESTE');
+ const bytes=await orderSpreadsheet(orders[0]);
+ const parsed=await parseFile({filename:'pedido.xlsx',content:Buffer.from(bytes).toString('base64'),
+   perfil_leitura:{fornecedor:'PAYOT',leitura_automatica:true}});
+ assert.deepEqual(parsed.items.map(({ean,sale_qty,bonus_qty})=>[ean,sale_qty,bonus_qty]),
+   [[itemA.ean,0,18],[itemB.ean,0,6]]);
+ const prepared=prepareOrders(parsed,{supplier:'PAYOT',reference:'911422',modalities:['normal','bonus'],
+   client_name:'Loja teste',cnpj:'02786558000250',client_code:'1',client_shop:'01',destination:'Loja teste',
+   delivery_date:'2026-12-09'},'pedido.xlsx');
+ assert.deepEqual(prepared.map(order=>[order.modality,order.items.map(item=>item.qty)]),[['bonus',[18,6]]]);
+ assert.deepEqual(Object.keys(unzipSync(await orderArchive(orders))),['Pedido-911422-Bonificacao.xlsx','Pedido-911423.xlsx']);
+ assert.throws(()=>readPurchasePages([page('1','02786558000250',[itemA],null,'BONIFICADO'),
+   page('1','02786558000250',[itemB],2)]),/divergem/);
+});
+
 test('rejeita total divergente e cliente diferente no mesmo pedido',()=>{
  assert.throws(()=>readPurchasePages([page('1','02786558000250',[itemA],2)]),/2 itens, mas 1/);
  assert.throws(()=>readPurchasePages([page('1','02786558000250',[itemA],null),page('1','02786558000331',[itemB],2)]),/divergem/);

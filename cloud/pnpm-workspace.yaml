@@ -1,0 +1,6 @@
+allowBuilds:
+  '@firebase/util': false
+  esbuild: false
+  protobufjs: false
+overrides:
+  '@grpc/grpc-js': 1.13.7

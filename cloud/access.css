@@ -1,0 +1,111 @@
+.access-layout {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  min-height: 100dvh;
+  background: var(--paper);
+}
+.access-masthead { background: var(--panel); border-bottom: 1px solid var(--line); }
+.access-masthead-inner { display: flex; align-items: center; max-width: 1240px; min-height: 64px; margin-inline: auto; padding-inline: clamp(16px, 4vw, 36px); }
+.access-masthead .brand-mark { width: 32px; height: 32px; }
+.access-main { display: grid; align-items: center; width: min(100%, 504px); min-width: 0; margin-inline: auto; padding: 32px 16px 48px; }
+.access-card {
+  --access-gutter: 32px;
+  width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+}
+.access-body { padding: 27px var(--access-gutter) 25px; }
+.access-title-row { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
+.access-card h1 { font-size: clamp(27px, 5vw, 33px); font-weight: 650; letter-spacing: -.04em; }
+.access-card p { color: var(--muted); font-size: 14px; margin: 6px 0 23px; }
+.access-card p strong { color: var(--ink); overflow-wrap: anywhere; }
+.access-card form { display: grid; gap: 12px; }
+.access-card form > .btn { min-height: 45px; margin-top: 2px; font-size: 14px; }
+.access-card .field input { min-height: 43px; font-size: 14px; padding-inline: 12px; background: var(--panel); }
+.access-card .field input:focus { background: var(--panel); border-color: var(--accent); }
+.access-card .field input:focus-visible { outline-offset: 2px; }
+.access-card .field input:autofill { box-shadow: 0 0 0 35px var(--accent-soft) inset; -webkit-text-fill-color: var(--ink); }
+.access-field-heading { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.access-help { min-height: 24px; padding: 2px 0; border: 0; border-radius: 2px; background: transparent; color: var(--accent); font-size: 12px; font-weight: 570; }
+.access-help:hover { text-decoration: underline; }
+.password-control { position: relative; }
+.password-control input { padding-inline-end: 70px !important; }
+.password-control button { position: absolute; inset: 5px 5px 5px auto; border: 0; border-radius: 6px; background: transparent; color: var(--muted); padding: 0 8px; font-size: 12px; }
+.password-control button:hover { background: var(--panel-raised); color: var(--ink); }
+#access-result:not(:empty) { padding: 9px 11px; margin-top: 11px; border: 1px solid var(--good-border); border-radius: 7px; background: var(--good-soft); color: var(--good); font-size: 12px; }
+#access-result.error:not(:empty) { border-color: var(--danger-border); background: var(--danger-soft); color: var(--danger); }
+.access-links { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 12px; padding: 0 var(--access-gutter) 16px; }
+.access-links button { min-height: 36px; background: transparent; border: 0; padding: 6px 0; color: var(--accent); font-size: 13px; }
+.access-links button:hover { text-decoration: underline; }
+.access-register { padding: 15px var(--access-gutter) 14px; border-top: 1px solid var(--line); border-radius: 0 0 13px 13px; background: var(--control); }
+.access-register h2 { color: var(--label); font-size: 12px; font-weight: 640; }
+.access-register > div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0 14px; }
+.access-register .btn { min-height: 35px; padding: 6px 0; border: 0; color: var(--accent); background: transparent; text-align: left; }
+.access-register .btn:hover:not(:disabled) { color: var(--accent-hover); background: transparent; text-decoration: underline; }
+.access-remember { display: inline-flex; justify-self: start; align-items: center; gap: 9px; min-height: 30px; color: var(--label); font-size: 13px; cursor: pointer; }
+.access-remember:hover { color: var(--ink); }
+.access-account { padding: 11px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--control); }
+.access-account span { display: block; color: var(--muted); font-size: 12px; }
+.access-account strong { display: block; margin-top: 2px; overflow-wrap: anywhere; font-size: 14px; font-weight: 600; }
+.company-code-receipt { display: flex; gap: 8px; }
+.company-code-receipt input, #access-company { font-variant-numeric: tabular-nums; letter-spacing: .05em; }
+.company-code-receipt input { flex: 1; }
+.company-code-receipt .btn { flex: none; }
+
+.access-main--verification { width: min(100%, 540px); }
+.verification-exit.btn {
+  min-height: 32px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+.verification-exit.btn:hover { background: var(--panel-raised); color: var(--ink); }
+.access-card--verification h1 { font-weight: 645; letter-spacing: -.042em; }
+.access-card--verification .access-description { margin: 10px 0 18px; font-size: 14px; line-height: 1.55; }
+.verification-address {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--control);
+}
+.verification-address > div > span { display: block; color: var(--muted); font-size: 12px; }
+.verification-address strong { display: block; margin-top: 2px; font-weight: 620; overflow-wrap: anywhere; }
+.verification-mail-icon {
+  display: grid;
+  grid-template-areas: 'icon';
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 9px;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.verification-mail-icon::before,
+.verification-mail-icon::after { content: ''; grid-area: icon; }
+.verification-mail-icon::before { width: 18px; height: 14px; border: 1.5px solid currentColor; border-radius: 3px; }
+.verification-mail-icon::after { width: 8px; height: 8px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-2.5px) rotate(45deg); }
+.access-card--verification form > .btn { min-height: 48px; font-size: 14px; }
+.verification-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 0 var(--access-gutter) 21px;
+}
+.verification-actions--single { grid-template-columns: minmax(0, 1fr); }
+.verification-actions .btn { min-height: 44px; padding-inline: 8px; background: transparent; text-align: center; }
+.verification-actions .btn:hover { background: var(--panel-raised); }
+.access-card--verification #access-result:not(:empty):not(.error) { padding: 0; border: 0; background: transparent; color: var(--muted); }
+
+@media (max-width: 520px) {
+  .access-masthead-inner { min-height: 56px; }
+  .access-main { align-items: start; padding: 23px 12px 26px; }
+  .access-card { --access-gutter: clamp(17px, 5vw, 26px); }
+  .access-body { padding-block: 22px; }
+  .access-card .field input { font-size: 16px; }
+}

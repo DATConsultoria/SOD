@@ -1,0 +1,372 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function contaVerificada() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function titularVerificado(empresa) {
+      return contaVerificada() && request.auth.uid == empresa && emailAtualDoCadastro(empresa);
+    }
+
+    function empresaAtiva(empresa) {
+      return get(/databases/$(database)/documents/users/$(empresa)/empresa/cadastro).data.get('nome_chave', '') != '';
+    }
+
+    function dono(empresa) {
+      return titularVerificado(empresa) && empresaAtiva(empresa);
+    }
+
+    function emailVerificado(email) {
+      return contaVerificada() && request.auth.token.email is string
+        && request.auth.token.email.lower() == email;
+    }
+
+    function temAcesso(empresa, permissoes) {
+      let email = request.auth.token.email.lower();
+      let vinculo = get(/databases/$(database)/documents/users/$(empresa)/acessos/$(email)).data;
+      return vinculo.usuario_id == request.auth.uid && vinculo.perfil in permissoes;
+    }
+
+    function autorizado(empresa, permissoes) {
+      return contaVerificada() && request.auth.token.email is string && temAcesso(empresa, permissoes)
+        && empresaAtiva(empresa) && emailAtualDoCadastro(request.auth.uid);
+    }
+
+    function codigoNumerico(codigo) {
+      return codigo is string && codigo.matches('[1-9][0-9]{9}');
+    }
+
+    function titularAutenticado(empresa) {
+      return request.auth != null && request.auth.uid == empresa;
+    }
+
+    function emailAtualDoCadastro(usuario) {
+      let correcao = /databases/$(database)/documents/users/$(usuario)/empresa/correcao_email;
+      return !exists(correcao) || emailVerificado(get(correcao).data.email);
+    }
+
+    function podeUsarCodigo(empresa) {
+      let email = request.auth.token.email.lower();
+      let vinculo = get(/databases/$(database)/documents/users/$(empresa)/acessos/$(email)).data;
+      return vinculo.perfil in ['operador', 'consulta', 'piloto']
+        && vinculo.usuario_id in ['', request.auth.uid];
+    }
+
+    match /codigos_empresa/{codigo} {
+      function codigoAtivo(empresa) {
+        let cadastro = get(/databases/$(database)/documents/users/$(empresa)/empresa/cadastro).data;
+        return cadastro.codigo == codigo && cadastro.get('nome_chave', '') != '';
+      }
+      allow get: if contaVerificada() && (request.auth.uid == resource.data.empresa
+        || (request.auth.token.email is string && podeUsarCodigo(resource.data.empresa)))
+        && codigoAtivo(resource.data.empresa) && emailAtualDoCadastro(request.auth.uid);
+      allow create: if codigoNumerico(codigo)
+        && request.resource.data.keys().hasOnly(['empresa'])
+        && titularVerificado(request.resource.data.empresa)
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/empresa/cadastro).data.codigo == codigo;
+    }
+
+    // Keep the same spelling rules in organizacao.mjs.
+    function chaveDoNome(nome) {
+      return nome.lower().replace('\\p{M}+', '')
+        .replace('[àáâãäå]', 'a').replace('[èéêë]', 'e')
+        .replace('[ìíîï]', 'i').replace('[òóôõö]', 'o')
+        .replace('[ùúûü]', 'u').replace('ç', 'c').replace('ñ', 'n').replace('[ýÿ]', 'y')
+        .replace('[^\\p{L}\\p{N}]+', ' ').trim();
+    }
+
+    function nomeValido(nome) {
+      return nome is string && nome.size() >= 2 && nome.size() <= 100 && chaveDoNome(nome) != '';
+    }
+
+    match /nomes_empresa/{chave} {
+      function cadastroComNome(empresa) {
+        return getAfter(/databases/$(database)/documents/users/$(empresa)/empresa/cadastro).data.nome_chave == chave;
+      }
+      allow get: if chave.matches('[\\p{L}\\p{N}]+( [\\p{L}\\p{N}]+)*') && resource == null;
+      allow create: if request.resource.data.keys().hasOnly(['empresa'])
+        && titularVerificado(request.resource.data.empresa) && cadastroComNome(request.auth.uid);
+      allow delete: if titularVerificado(resource.data.empresa) && !cadastroComNome(request.auth.uid);
+    }
+
+    match /users/{empresa}/empresa/solicitacao {
+      allow get, delete: if titularAutenticado(empresa);
+      allow create, update: if titularAutenticado(empresa)
+        && request.resource.data.keys().hasOnly(['nome']) && nomeValido(request.resource.data.nome);
+    }
+
+    match /users/{empresa}/empresa/correcao_email {
+      allow get: if titularAutenticado(empresa);
+      allow create, update: if titularAutenticado(empresa)
+        && (!exists(/databases/$(database)/documents/users/$(empresa)/empresa/cadastro) || !empresaAtiva(empresa))
+        && request.resource.data.keys().hasOnly(['email'])
+        && request.resource.data.email is string && request.resource.data.email.size() <= 254
+        && request.resource.data.email == request.resource.data.email.lower()
+        && request.resource.data.email.matches('[^@\\s]+@[^@\\s]+[.][^@\\s]+');
+    }
+
+    match /users/{empresa}/empresa/cadastro {
+      function empresaValida() {
+        let dados = request.resource.data;
+        return dados.keys().hasOnly(['nome', 'codigo', 'nome_chave']) && codigoNumerico(dados.codigo)
+          && nomeValido(dados.nome) && dados.nome_chave == chaveDoNome(dados.nome)
+          && getAfter(/databases/$(database)/documents/nomes_empresa/$(dados.nome_chave)).data.empresa == empresa;
+      }
+
+      function codigoDaEmpresa() {
+        let codigo = request.resource.data.codigo;
+        return getAfter(/databases/$(database)/documents/codigos_empresa/$(codigo)).data.empresa == empresa;
+      }
+
+      allow get: if titularAutenticado(empresa) || autorizado(empresa, ['operador', 'consulta']);
+      allow create: if titularVerificado(empresa) && empresaValida() && codigoDaEmpresa();
+      allow update: if titularVerificado(empresa) && empresaValida() && codigoDaEmpresa() && atualizaCadastro();
+
+      function atualizaCadastro() {
+        let chaveAnterior = resource.data.get('nome_chave', '');
+        let dados = request.resource.data;
+        return chaveAnterior == '' ? dados.codigo != resource.data.codigo : (
+          dados.codigo == resource.data.codigo && (dados.nome_chave == chaveAnterior
+            || !existsAfter(/databases/$(database)/documents/nomes_empresa/$(chaveAnterior)))
+        );
+      }
+    }
+
+    function acessoValido() {
+      let dados = request.resource.data;
+      return dados.keys().hasOnly(['perfil', 'usuario_id'])
+        && dados.perfil in ['operador', 'consulta', 'piloto'] && dados.usuario_id is string;
+    }
+
+    function totalAcessos(empresa) {
+      let contador = /databases/$(database)/documents/users/$(empresa)/config/convites;
+      return exists(contador) ? get(contador).data.total : 0;
+    }
+
+    function ajustaVaga(empresa, email, delta, acao) {
+      let proximo = getAfter(/databases/$(database)/documents/users/$(empresa)/config/convites).data;
+      return proximo.total == totalAcessos(empresa) + delta
+        && proximo.email == email && proximo.acao == acao;
+    }
+
+    match /users/{empresa}/acessos/{email} {
+      allow get: if dono(empresa) || (emailVerificado(email) && emailAtualDoCadastro(request.auth.uid));
+      allow list: if dono(empresa);
+      allow create: if dono(empresa) && email == email.lower()
+        && email.matches('[^/@ ]+@[^/@ ]+[.][^/@ ]+')
+        && acessoValido() && request.resource.data.usuario_id == ''
+        && ajustaVaga(empresa, email, 1, 'adicionar');
+      allow update: if acessoValido() && (
+        (dono(empresa) && request.resource.data.usuario_id == resource.data.usuario_id)
+        || (emailVerificado(email) && resource.data.usuario_id == ''
+          && emailAtualDoCadastro(request.auth.uid)
+          && request.resource.data.usuario_id == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usuario_id']))
+      );
+      allow delete: if dono(empresa) && ajustaVaga(empresa, email, -1, 'revogar');
+    }
+
+    match /users/{empresa}/config/convites {
+      function alteraTotal(anterior) {
+        let dados = request.resource.data;
+        let convite = /databases/$(database)/documents/users/$(empresa)/acessos/$(dados.email);
+        return dados.keys().hasOnly(['total', 'email', 'acao'])
+          && dados.total is int && dados.total >= 0
+          && ((dados.acao == 'adicionar' && dados.total == anterior + 1 && dados.total <= 5
+              && !exists(convite) && existsAfter(convite))
+            || (dados.acao == 'revogar' && dados.total == anterior - 1
+              && exists(convite) && !existsAfter(convite)));
+      }
+
+      allow create: if dono(empresa) && alteraTotal(0);
+      allow update: if dono(empresa) && alteraTotal(resource.data.total);
+    }
+
+    function aguardando(status) {
+      return status in ['queued', 'brbrand_queued'];
+    }
+
+    function aptoParaFila(dados) {
+      return ((dados.status == 'queued' && dados.execution_mode == 'selenium' && dados.get('supplier', '') != 'BR BRAND')
+          || (dados.status == 'brbrand_queued' && dados.execution_mode == 'brbrand' && dados.supplier == 'BR BRAND'))
+        && dados.is_demo == false
+        && dados.submission_started == false && dados.external_ref == ''
+        && dados.issues is list && dados.issues.size() == 0
+        && dados.items is list && dados.items.size() > 0 && dados.items.size() <= 1000;
+    }
+
+    function inclusaoDeOperador(id) {
+      let dados = request.resource.data;
+      return id.matches('[0-9a-f]{64}') && dados.id == id && dados.is_demo == false
+        && dados.seq is int && dados.seq > 0 && dados.external_ref == ''
+        && dados.attempts == 0 && dados.submission_started == false && !('worker_id' in dados)
+        && (dados.status in ['pending', 'ready'] || aptoParaFila(dados));
+    }
+
+    function entradaNaFilaValida() {
+      let dados = request.resource.data;
+      return dados.entrada_fila == request.time && dados.seq is int && dados.seq > 0;
+    }
+
+    function prioridadeAtualizada(empresa, id) {
+      let novo = getAfter(/databases/$(database)/documents/users/$(empresa)/config/prioridade_fila).data;
+      return novo.pedido_id == id && novo.atualizado_em == request.time;
+    }
+
+    function reservaDaFilaValida(empresa, dados) {
+      let prioridade = /databases/$(database)/documents/users/$(empresa)/config/prioridade_fila;
+      let agente = /databases/$(database)/documents/users/$(empresa)/config/agent;
+      return dados.entrada_fila is timestamp
+        && (dados.get('cnpj', 'legado') != '' || (dados.client_code is string
+          && dados.client_code.matches('^[A-Za-z0-9._ /-]{1,60}$')
+          && get(agente).data.versao_fila >= 5 && dados.worker_id == get(agente).data.worker_id))
+        && (!exists(prioridade) || dados.get('revisao_prioridade', '') == get(prioridade).data.revisao);
+    }
+
+    function ordemDaFilaPreservada(empresa, id) {
+      let atual = resource.data;
+      let proximo = request.resource.data;
+      let alterados = proximo.diff(atual).affectedKeys();
+      return !alterados.hasAny(['seq'])
+        && (atual.status == 'queued' && proximo.status == 'running' ? reservaDaFilaValida(empresa, proximo)
+          : atual.status == 'brbrand_queued' && proximo.status == 'brbrand_running' ?
+            reservaBrBrandValida(empresa, id, atual, proximo)
+          : !alterados.hasAny(['revisao_prioridade']))
+        && (!alterados.hasAny(['prioridade_fila']) || (aguardando(atual.status) && proximo.status == atual.status
+          && atual.is_demo == false && proximo.prioridade_fila is bool
+          && alterados.hasOnly(['prioridade_fila', 'updated_at', 'events']) && prioridadeAtualizada(empresa, id)))
+        && (aguardando(proximo.status) && atual.status != proximo.status ? entradaNaFilaValida() && aptoParaFila(proximo)
+        : !alterados.hasAny(['entrada_fila']));
+    }
+
+    function alteracaoDeOperador() {
+      let atual = resource.data;
+      let proximo = request.resource.data;
+      let alterados = proximo.diff(atual).affectedKeys();
+      return atual.is_demo == false && (
+        (atual.status in ['ready', 'pending', 'failed']
+          && alterados.hasOnly(['client_name', 'cnpj', 'client_code', 'client_shop', 'destination',
+            'delivery_date', 'note', 'items', 'issues', 'item_count', 'units', 'status',
+            'updated_at', 'events', 'stage', 'execution_mode', 'entrada_fila',
+            'brbrand_payment', 'brbrand_payment_condition', 'brbrand_price_table', 'brbrand_order_type'])
+          && (proximo.status in ['pending', 'ready', 'cancelled']
+            || (atual.status == 'ready' && aptoParaFila(proximo))))
+        || (aguardando(atual.status) && proximo.status == 'cancelled'
+          && alterados.hasOnly(['status', 'updated_at', 'events', 'stage']))
+        || (aguardando(atual.status) && proximo.status == atual.status && alterados.hasAny(['prioridade_fila']))
+      );
+    }
+
+    function reservaBrBrandValida(empresa, id, atual, proximo) {
+      let agente = get(/databases/$(database)/documents/users/$(empresa)/config/agent_brbrand).data;
+      let prioridade = /databases/$(database)/documents/users/$(empresa)/config/prioridade_fila;
+      return aptoParaFila(atual) && proximo.id == id && proximo.execution_mode == 'brbrand'
+        && atual.entrada_fila is timestamp && agente.ready == true && agente.worker_id == proximo.worker_id
+        && proximo.attempts == atual.attempts + 1
+        && (!exists(prioridade) || proximo.get('revisao_prioridade', '') == get(prioridade).data.revisao);
+    }
+
+    function alteracaoBrBrand() {
+      let atual = resource.data;
+      let proximo = request.resource.data;
+      let alterados = proximo.diff(atual).affectedKeys();
+      return atual.execution_mode == 'brbrand' && atual.supplier == 'BR BRAND' && atual.is_demo == false
+        && proximo.submission_started == false && proximo.external_ref == ''
+        && ((atual.status == 'brbrand_queued' && proximo.status == 'brbrand_running'
+          && alterados.hasOnly(['status', 'updated_at', 'events', 'stage', 'worker_id', 'attempts', 'revisao_prioridade']))
+        || (atual.status == 'brbrand_running' && proximo.status in ['brbrand_running', 'review', 'failed']
+          && alterados.hasOnly(['status', 'updated_at', 'events', 'stage'])));
+    }
+
+    function alteracaoDoPiloto(empresa, id) {
+      let atual = resource.data;
+      let proximo = request.resource.data;
+      let alterados = proximo.diff(atual).affectedKeys();
+      let agente = get(/databases/$(database)/documents/users/$(empresa)/config/agent).data;
+      let mesmoPiloto = atual.get('worker_id', '') == agente.get('worker_id', '_');
+      return atual.is_demo == false && proximo.id == id && atual.execution_mode == 'selenium'
+        && alterados.hasOnly(['id', 'status', 'updated_at', 'events', 'stage', 'worker_id',
+          'attempts', 'revisao_prioridade', 'client_name', 'client_code', 'client_shop',
+          'submission_started', 'external_ref'])
+        && (!alterados.hasAny(['submission_started'])
+          || (atual.status == 'running' && proximo.status == 'running' && mesmoPiloto
+            && atual.submission_started == false && proximo.submission_started == true
+            && proximo.external_ref == ''))
+        && (!alterados.hasAny(['external_ref']) || proximo.status == 'confirmed')
+        && (proximo.status != 'confirmed' || (atual.status == 'running' && mesmoPiloto
+          && atual.submission_started == true && proximo.submission_started == true
+          && atual.external_ref == '' && proximo.external_ref is string
+          && proximo.external_ref.matches('^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$')))
+        && (!alterados.hasAny(['client_name', 'client_code', 'client_shop'])
+          || (atual.status == 'running' && proximo.status == 'review'
+            && atual.worker_id == get(/databases/$(database)/documents/users/$(empresa)/config/agent).data.worker_id
+            && get(/databases/$(database)/documents/users/$(empresa)/config/agent).data.versao_fila >= 4
+            && proximo.client_name is string && proximo.client_name.size() > 0 && proximo.client_name.size() <= 300
+            && proximo.client_code is string && proximo.client_code.size() > 0 && proximo.client_code.size() <= 300
+            && proximo.client_shop is string && proximo.client_shop.size() > 0 && proximo.client_shop.size() <= 300))
+        && ((atual.status == 'queued' && proximo.status == 'running' && aptoParaFila(atual)
+            && proximo.worker_id is string && proximo.worker_id.size() > 0 && proximo.worker_id.size() <= 128
+            && proximo.attempts == atual.attempts + 1)
+          || (atual.status == 'running' && proximo.status in ['running', 'failed', 'review', 'confirmed']
+            && (proximo.status != 'failed' || atual.get('submission_started', false) == false)
+            && !alterados.hasAny(['worker_id', 'attempts'])));
+    }
+
+    match /users/{empresa}/orders/{id} {
+      allow read: if dono(empresa) || autorizado(empresa, ['operador', 'consulta', 'piloto']);
+      allow create: if !request.resource.data.keys().hasAny(['prioridade_fila', 'revisao_prioridade', 'removido_em'])
+        && (aguardando(request.resource.data.status) ? entradaNaFilaValida() && aptoParaFila(request.resource.data) : !('entrada_fila' in request.resource.data))
+        && (dono(empresa) || (autorizado(empresa, ['operador']) && inclusaoDeOperador(id)));
+      allow delete: if dono(empresa) && resource.data.status == 'confirmed' && resource.data.is_demo == false;
+      allow update: if ordemDaFilaPreservada(empresa, id)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['removido_em'])
+        && (dono(empresa)
+        || (autorizado(empresa, ['operador']) && alteracaoDeOperador())
+        || (autorizado(empresa, ['piloto']) && (alteracaoBrBrand() || alteracaoDoPiloto(empresa, id))));
+    }
+
+    match /users/{empresa}/{cadastro}/{id} {
+      allow read: if cadastro in ['clients', 'products', 'product_keys']
+        && (dono(empresa) || autorizado(empresa, ['operador', 'consulta']));
+      allow write: if cadastro in ['clients', 'products', 'product_keys'] && dono(empresa);
+    }
+
+    match /users/{empresa}/config/{id} {
+      allow get: if dono(empresa)
+        || (id in ['settings', 'agent', 'agent_brbrand', 'prioridade_fila'] && autorizado(empresa, ['operador', 'consulta', 'piloto']))
+        || (id == 'counter' && autorizado(empresa, ['operador']));
+      allow list: if dono(empresa);
+      allow delete: if dono(empresa) && !(id in ['convites', 'prioridade_fila']);
+      allow create, update: if !(id in ['convites', 'prioridade_fila']) && (dono(empresa) || (
+        id in ['agent', 'agent_brbrand'] && autorizado(empresa, ['piloto'])
+        && request.resource.data.keys().hasOnly(['id', 'worker_id', 'last_seen', 'ready', 'browser', 'issues', 'versao_fila'])
+      ));
+    }
+
+    match /users/{empresa}/config/prioridade_fila {
+      function atualizacaoValida() {
+        let dados = request.resource.data;
+        let pedido = /databases/$(database)/documents/users/$(empresa)/orders/$(dados.pedido_id);
+        return dados.keys().hasOnly(['revisao', 'pedido_id', 'atualizado_em'])
+          && dados.revisao is string && dados.revisao.matches('[0-9a-f-]{36}')
+          && (resource == null || dados.revisao != resource.data.revisao)
+          && dados.pedido_id is string && dados.pedido_id.matches('[0-9a-f]{64}')
+          && dados.atualizado_em == request.time
+          && get(pedido).data.status == 'queued' && getAfter(pedido).data.status == 'queued'
+          && get(pedido).data.get('prioridade_fila', false) != getAfter(pedido).data.prioridade_fila;
+      }
+      allow create, update: if (dono(empresa) || autorizado(empresa, ['operador'])) && atualizacaoValida();
+    }
+
+    match /users/{empresa}/config/counter {
+      function contadorValido() {
+        return request.resource.data.keys().hasOnly(['seq']) && request.resource.data.seq is int;
+      }
+      allow create: if autorizado(empresa, ['operador']) && contadorValido()
+        && request.resource.data.seq >= 1 && request.resource.data.seq <= 100;
+      allow update: if autorizado(empresa, ['operador']) && contadorValido()
+        && request.resource.data.seq > resource.data.seq && request.resource.data.seq <= resource.data.seq + 100;
+    }
+  }
+}

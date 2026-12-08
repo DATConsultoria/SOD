@@ -1,0 +1,79 @@
+{
+  "hosting": [
+    {
+      "public": "firebase-dist",
+      "ignore": [
+        "firebase.json",
+        "**/.*",
+        "**/node_modules/**"
+      ],
+      "redirects": [
+        {
+          "source": "/downloads/Nexo-Pedidos-Windows.zip",
+          "destination": "/downloads/salesorderdesk-windows.zip",
+          "type": 301
+        },
+        {
+          "source": "/downloads/Fluxo-Pedidos-Windows.zip",
+          "destination": "/downloads/salesorderdesk-windows.zip",
+          "type": 301
+        }
+      ],
+      "rewrites": [
+        {
+          "source": "**",
+          "destination": "/index.html"
+        }
+      ],
+      "headers": [
+        {
+          "source": "**",
+          "headers": [
+            {
+              "key": "X-Content-Type-Options",
+              "value": "nosniff"
+            },
+            {
+              "key": "Referrer-Policy",
+              "value": "no-referrer"
+            },
+            {
+              "key": "X-Frame-Options",
+              "value": "DENY"
+            },
+            {
+              "key": "Permissions-Policy",
+              "value": "camera=(), microphone=(), geolocation=()"
+            },
+            {
+              "key": "Content-Security-Policy",
+              "value": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache"
+            }
+          ]
+        },
+        {
+          "source": "/downloads/salesorderdesk-windows.zip",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/zip"
+            },
+            {
+              "key": "Content-Disposition",
+              "value": "attachment; filename=\"salesorderdesk-windows.zip\""
+            }
+          ]
+        }
+      ],
+      "site": "sod-pedidos-dd4a22ca"
+    }
+  ],
+  "firestore": {
+    "rules": "cloud/firestore.rules",
+    "indexes": "cloud/firestore.indexes.json"
+  }
+}

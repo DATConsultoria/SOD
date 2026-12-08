@@ -1,0 +1,153 @@
+@container team (min-width: 760px) {
+  .team-details:has(.access-editor:not([hidden])) { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+}
+
+@container workspace (max-width: 780px) {
+  .settings-layout { grid-template-columns: minmax(0, 1fr); }
+  .settings-layout #settings-connector { grid-column: auto; grid-row: auto; }
+  .queue-panel { grid-template-columns: minmax(0, 1fr) auto; gap: 12px 10px; }
+  .queue-metrics { grid-area: 2 / 1 / 3 / -1; border-top: 1px solid var(--line); padding-top: 10px; }
+  .queue-metrics > :first-child { border-inline-start: 0; padding-inline-start: 0; }
+  .queue-actions { grid-area: 1 / 2; }
+}
+
+@container workspace (max-width: 705px) {
+  .list-toolbar { column-gap: 12px; padding-inline: 12px; }
+  .list-toolbar .tabs { column-gap: 11px; }
+  .list-toolbar > .search, .list-filters { flex: 1 1 100%; min-width: 0; }
+}
+
+@container workspace (max-width: 450px) {
+  .queue-panel { padding: 12px; }
+  .queue-icon { width: 31px; height: 31px; }
+  .queue-metrics > div { padding-inline: 6px; }
+  .queue-metrics { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr); }
+  .queue-metrics .queue-next { padding: 4px 6px; }
+  .queue-metrics dt { font-size: 11px; }
+  .queue-next dd { font-size: 14px; }
+  .queue-next .queue-client { display: none; }
+  .queue-actions .btn { min-height: 32px; padding-inline: 7px; }
+  .list-toolbar { gap: 4px; padding: 6px 12px 10px; }
+  .list-toolbar .tabs { gap: 2px 4px; }
+  .order-tabs .tab { padding-inline: 7px; min-height: 36px; }
+  .list-filters select { flex: 1 1 100%; max-width: 100%; }
+}
+
+@container records (max-width: 700px) {
+  .orders-table :is(th,td) { padding-inline: 9px; }
+  .orders-table .order-number { font-size: 11px; }
+}
+
+@container records (max-width: 540px) {
+  .records-table, .records-table :is(thead, tbody), .records-table td { display: block; }
+  .records-table thead { position: sticky; top: 0; z-index: 1; }
+  .records-table thead tr { display: block; }
+  .records-table thead th:not(:has(.select-all-label)) {
+    position: absolute;
+    clip-path: inset(50%);
+    inline-size: 1px;
+    block-size: 1px;
+    padding: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .records-table thead .checkbox-cell:has(.select-all-label) { display: block; inline-size: auto; padding: 10px 12px; }
+  .select-all-label span { display: inline; }
+  .records-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+    align-items: start;
+    gap: 9px;
+    padding: 11px 13px;
+    border-top: 1px solid var(--line);
+  }
+  .records-table tbody td { inline-size: auto; min-inline-size: 0; border: 0; padding: 0; }
+  .records-table tbody :is(.record-main, .record-open, .checkbox-cell) { width: auto; }
+  .records-table tbody .record-main { grid-column: 1 / 3; }
+  .records-table tbody .record-open { grid-column: 3; grid-row: 1; justify-self: end; }
+  .records-table tbody .record-field::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 3px;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .orders-table tbody tr { grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(50px, auto) 36px; }
+  .orders-table tbody .record-main { grid-area: 1 / 1 / 2 / 3; width: auto; }
+  .orders-table tbody .record-number { display: none; }
+  .orders-table .mobile-order-number { display: inline; }
+  .orders-table tbody .record-select { grid-area: 1 / 3; align-self: center; justify-self: end; }
+  .orders-table tbody .record-open { grid-area: 1 / 4; }
+  .orders-table tbody .record-field { grid-row: 2; }
+  .orders-table tbody .record-field[data-label="Modalidade"] { grid-column: 1; }
+  .orders-table tbody .record-field[data-label="Itens"] { grid-column: 2; }
+  .orders-table tbody .record-state { grid-area: 2 / 3 / 3 / 5; width: auto; max-inline-size: 7rem; justify-self: end; align-self: end; }
+  .orders-table tbody .order-state-actions { justify-content: flex-end; }
+  .orders-table tbody .queue-position { text-align: right; }
+  .orders-table tbody tr:has(.record-select:empty) .record-select { display: none; }
+  .orders-table tbody tr:not(:has(.record-select input)) .record-main { grid-column: 1 / 4; }
+}
+
+@media (min-width: 1150px) {
+  .workspace-board:has(.context-panel:not([hidden])) { grid-template-columns: minmax(0, 1fr) minmax(340px, 43%); }
+  .context-panel { position: sticky; top: 77px; }
+}
+
+@media (max-width: 1149px) {
+  .context-panel { order: -1; }
+}
+
+@media (max-width: 1180px) {
+  :root { --sidebar-size: 200px; }
+  .content, .topbar { padding-inline: 22px; }
+}
+
+@media (max-width: 970px) {
+  .content, .topbar { padding-inline: 17px; }
+}
+
+@media (max-width: 760px) {
+  :root { --sidebar-size: 240px; }
+  .shell { display: block; }
+  .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(var(--sidebar-size), 82vw);
+    transform: translateX(-100%);
+    transition: transform .2s, visibility .2s;
+    visibility: hidden;
+  }
+  .shell.menu-open .sidebar { transform: translateX(0); visibility: visible; }
+  .shell.menu-open .menu-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    z-index: 14;
+    background: var(--shade);
+    border: 0;
+  }
+  .icon-button.menu-toggle { display: inline-flex; }
+  .topbar { min-height: 58px; padding-inline: 14px; }
+  .content { padding: 18px 14px 27px; }
+}
+
+@media (max-width: 570px) {
+  .topbar { gap: 7px; }
+  .page-heading { align-items: flex-start; flex-direction: column; margin-bottom: 14px; gap: 10px; }
+  .heading-actions { justify-content: flex-start; }
+  .form-grid, .mapping-fields { grid-template-columns: minmax(0, 1fr); }
+  .form-actions { align-items: flex-start; flex-direction: column; }
+  .settings-group { padding: 13px; }
+  .table:not(.records-table) :is(th, td) { padding-inline: 6px; }
+  .search { flex: 1 1 100%; }
+}
+
+@media (max-width: 480px) {
+  .workspace-role { display: none; }
+}
+
+@media (max-height: 360px) {
+  .context-panel { position: static; }
+  .context-card { max-block-size: none; }
+}

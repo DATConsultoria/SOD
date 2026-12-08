@@ -1,0 +1,8 @@
+{
+  "descricao": ["descricao", "descricaoproduto", "descricaodoproduto", "descricaodoitem", "descricaoitem", "descricaomaterial", "produto", "item", "nome", "nomeproduto", "nomedoproduto", "denominacao", "mercadoria", "description", "productname"],
+  "quantidade": ["quantidade", "quant", "qtde", "qtd", "qtdvd", "qtdvenda", "quantidadevenda", "quantidadedevenda", "quantidadepedido", "quantidadedopedido", "quantidadesolicitada", "qtdsolicitada", "qtdsolic", "qtdsol", "qtdpedido", "qtdpedida", "qtpedida", "quantidadepedida", "quantidadecomprar", "quantidadeapedir", "qtdcompra", "qtped", "unidades", "unidadespedidas", "unidadesdopedido", "quantity", "orderquantity"],
+  "ean": ["ean", "ean13", "eanvenda", "gtin", "gtin13", "gtin14", "codigobarras", "codigodebarras", "codbarra", "codbarras", "barcode"],
+  "codigo_erp": ["codigoerp", "codigonoerp", "codigodoprodutonoerp", "codigototvs", "codtotvs", "codigoprotheus", "codigodestino", "codigosistema", "codigodosistema", "referenciaerp", "erpcode", "codigopayot"],
+  "codigo_origem": ["codigo", "cod", "codproduto", "codigoproduto", "codigodoproduto", "codigoorigem", "codigodeorigem", "codigofornecedor", "codigodofornecedor", "referencia", "referenciainterna", "codinterno", "codigointerno", "ref", "sku", "skuorigem", "productcode"],
+  "bonificacao": ["bonificacao", "qtdbnf", "qtdbonificacao", "quantidadebonificacao", "quantidadedebonificacao", "qtdbonificada", "qtdbonif", "qtdbrinde", "quantidadebrinde", "unidadesbonificadas"]
+}

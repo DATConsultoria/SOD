@@ -1,0 +1,65 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {unzipSync} from 'fflate';
+import {readPurchasePages} from '../pdf-converter.mjs';
+import {orderSpreadsheet,orderArchive} from '../pdf-spreadsheet.mjs';
+import {parseFile} from '../spreadsheet.mjs';
+import {analyzePayotCatalog,reconcilePayotOrders} from '../payot-catalog.mjs';
+import {prepareOrders,validate,settingsDefaults} from '../business.mjs';
+const token=(text,x,y)=>({str:text,transform:[1,0,0,1,x,y]});
+function page(reference,clientCnpj,items,total){
+ const out=[token('Número do Pedido:',187,802),token(reference,329,802),token('Data:',490,802),token('04/12/2026',524,802),
+  token('Empresa',94,771),token('2',141,771),token('CLIENTE TESTE',160,771),token('COMPRA MERC.',344,771),token('CNPJ:',468,771),token(clientCnpj,502,771),
+  token('Cidade',94,743),token('RECIFE',142,743),token('UF',344,743),token('PE',359,743),
+  token('Entrega:',466,708),token('09/12/2026',504,708),token('Cód.Barras',23,694),token('Código',76,694),token('Produto',115,694),token('Qt. Pedida',273,694),token('Vlr IPI',321,694)];
+ for(let i=0;i<items.length;i++){
+  const y=680-i*22, item=items[i];
+  out.push(token(item.ean,25,y),token(item.source,81,y),token(item.description,115,y),token(String(item.qty),304,y));
+ }
+ if(total!=null)out.push(token(String(total),77,100),token('Itens',95,100));
+ return out;
+}
+const itemA={ean:'7896609546611',source:'861506',description:'PO COMPACTO 20',qty:18};
+const itemB={ean:'7896609546628',source:'861507',description:'PO COMPACTO 30',qty:6};
+test('reconcilia páginas do mesmo pedido e mantém quantidade, código e identificação na planilha',async()=>{
+ const orders=readPurchasePages([page('911422','02786558000250',[itemA],null),page('911422','02786558000250',[itemB],2)]);
+ assert.equal(orders.length,1);assert.deepEqual(orders[0].items.map(({ean,source,qty})=>[ean,source,qty]),[[itemA.ean,itemA.source,18],[itemB.ean,itemB.source,6]]);
+ const bytes=await orderSpreadsheet(orders[0]);
+ const parsed=await parseFile({filename:'pedido.xlsx',content:Buffer.from(bytes).toString('base64'),perfil_leitura:{id:'payot',nome:'Payot',fornecedor:'PAYOT',leitura_automatica:true}});
+ assert.deepEqual([parsed.order_groups[0].reference,parsed.order_groups[0].cnpj,parsed.order_groups[0].delivery_date],['911422','02786558000250','2026-12-09']);
+ assert.deepEqual(parsed.items.map(({ean,source_code,sale_qty,target_code})=>[ean,source_code,sale_qty,target_code]),[[itemA.ean,itemA.source,18,''],[itemB.ean,itemB.source,6,'']]);
+ assert.deepEqual(Object.keys(unzipSync(await orderArchive(orders))),['Pedido-911422.xlsx']);
+});
+test('rejeita total divergente e cliente diferente no mesmo pedido',()=>{
+ assert.throws(()=>readPurchasePages([page('1','02786558000250',[itemA],2)]),/2 itens, mas 1/);
+ assert.throws(()=>readPurchasePages([page('1','02786558000250',[itemA],null),page('1','02786558000331',[itemB],2)]),/divergem/);
+ assert.throws(()=>readPurchasePages([[]]),/não foi possível identificar/);
+});
+
+test('exporta o código Payot pelo EAN e mantém o item divergente pendente na importação',async()=>{
+ const [order]=readPurchasePages([page('911422','02786558000250',[itemA,itemB],2)]);
+ const catalog=analyzePayotCatalog([{sheet:'Payot',data:[['CÓD','','DESCRIÇÃO','QTDE','DESC.','TABELA','TOTAL'],
+  ['48202',itemA.ean,'Pó compacto retinol 20','','','',''],['48203',itemB.ean,'Pó compacto retinol 30','','','','']]}]);
+ const registered=[{ean:itemB.ean,supplier:'PAYOT',normal_code:'99999'}];
+ const [reconciled]=reconcilePayotOrders([order],registered,catalog);
+ assert.equal(reconciled.items[0].payotCode,'48202');
+ assert.match(reconciled.items[1].payotIssue,/outro código Payot/);
+ const bytes=await orderSpreadsheet(reconciled);
+ const parsed=await parseFile({filename:'pedido.xlsx',content:Buffer.from(bytes).toString('base64'),perfil_leitura:{fornecedor:'PAYOT',leitura_automatica:true}});
+ assert.deepEqual(parsed.items.map(({ean,source_code,sale_qty,target_code})=>[ean,source_code,sale_qty,target_code]),[[itemA.ean,itemA.source,18,'48202'],[itemB.ean,itemB.source,6,'']]);
+ const [prepared]=prepareOrders(parsed,{supplier:'PAYOT',reference:order.reference,client_name:'Loja teste',cnpj:order.cnpj,client_code:'1',client_shop:'01',destination:'Loja teste',delivery_date:order.deliveryDate},'pedido.xlsx');
+ const result=validate(prepared,settingsDefaults,registered);
+ assert.equal(result.status,'pending');
+ assert.equal(result.items[1].target_code,'');
+ assert.match(result.issues.find(issue=>issue.includes('outro código Payot')),/Linha 3/);
+});
+
+test('confere com o cadastro Payot por EAN e recusa códigos compartilhados',()=>{
+ const [order]=readPurchasePages([page('911422','02786558000250',[itemA,itemB],2)]);
+ const product={supplier:'PAYOT',ean:itemA.ean,normal_code:'48202',description:'Pó compacto'};
+ const [matched]=reconcilePayotOrders([order],[product,{...product,supplier:'OUTRO',ean:itemB.ean}]);
+ assert.equal(matched.items[0].payotCode,'48202');
+ assert.match(matched.items[1].payotIssue,/não encontrado/);
+ const [shared]=reconcilePayotOrders([order],[product,{...product,ean:itemB.ean}]);
+ assert.ok(shared.items.every(item=>/mais de um EAN/.test(item.payotIssue)));
+});

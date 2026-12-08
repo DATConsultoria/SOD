@@ -1,0 +1,27 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "orders",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {"fieldPath": "status", "order": "ASCENDING"},
+        {"fieldPath": "entrada_fila", "order": "ASCENDING"},
+        {"fieldPath": "seq", "order": "ASCENDING"}
+      ]
+    },
+    {
+      "collectionGroup": "orders",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {"fieldPath": "status", "order": "ASCENDING"},
+        {"fieldPath": "prioridade_fila", "order": "ASCENDING"},
+        {"fieldPath": "entrada_fila", "order": "ASCENDING"},
+        {"fieldPath": "seq", "order": "ASCENDING"}
+      ]
+    }
+  ],
+  "fieldOverrides": [
+    {"collectionGroup":"orders","fieldPath":"items","indexes":[]},
+    {"collectionGroup":"orders","fieldPath":"events","indexes":[]}
+  ]
+}

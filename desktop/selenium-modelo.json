@@ -1,0 +1,18 @@
+{
+  "enabled": false,
+  "allow_submit": false,
+  "url": "",
+  "browser": "auto",
+  "accept_insecure_certs": false,
+  "headless": false,
+  "timeout": 40,
+  "login_steps": [],
+  "prepare_steps": [],
+  "item_steps": [],
+  "verify_steps": [],
+  "submit": {"by": "css", "selector": ""},
+  "success": {"by": "css", "selector": ""},
+  "confirmation": {"by": "css", "selector": "", "pattern": "Pedido\\s+(\\d+)"},
+  "error": {"by": "css", "selector": ""},
+  "modalities": {}
+}

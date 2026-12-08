@@ -7,8 +7,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Piloto de Pedidos SOD")]
 [assembly: AssemblyProduct("SOD Pedidos")]
-[assembly: AssemblyVersion("1.7.81.0")]
-[assembly: AssemblyFileVersion("1.7.81.0")]
+[assembly: AssemblyVersion("1.7.82.0")]
+[assembly: AssemblyFileVersion("1.7.82.0")]
 
 internal static class PilotProgram
 {

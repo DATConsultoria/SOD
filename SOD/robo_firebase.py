@@ -16,7 +16,7 @@ from nexo.executor import (MAX_ERP_WINDOWS, ErpSaveRejected, ErpSessionCloseErro
                            SeleniumExecutor, close_erp_session, create_driver, load_profile, profile_health,
                            supports_customer_lookup, validate_web_address)
 from nexo.brbrand import BrBrandExecutor, normalized
-from nexo.firebase_queue import BrBrandQueue, FirebaseError, FirestoreQueue, age, timestamp
+from nexo.firebase_queue import BrBrandQueue, FirebaseError, FirebaseLoginError, FirestoreQueue, age, timestamp
 from nexo.firebase_watch import QueueWatch
 from nexo.importer import (PAYOT_TESTER_RATIO, generated_payot_tester, is_tester,
                            payot_tester_code, valid_cnpj)
@@ -878,13 +878,21 @@ def desktop_main(args):
                     automatic_save=False if brbrand else load_profile(args.profile).get('allow_submit') is True))
         desktop_event('disconnected', message='Robô desconectado.')
         return 0
-    except FirebaseError as exc:
-        if exc.label == '42501':
-            message = 'Abra o painel com uma conta verificada para conectar o robô à empresa.'
-        elif exc.code in (400, 401, 403):
-            message = 'Confirme o e-mail da conta e confira sua senha.'
+    except FirebaseLoginError as exc:
+        if exc.label in ('INVALID_LOGIN_CREDENTIALS', 'INVALID_PASSWORD', 'EMAIL_NOT_FOUND', 'INVALID_EMAIL'):
+            message = 'O SOD recusou o e-mail ou a senha. Use os mesmos dados com que você entra no painel do SOD.'
+        elif exc.label == 'USER_DISABLED':
+            message = 'A conta do SOD está desativada.'
+        elif exc.code == 429 or exc.label == 'TOO_MANY_ATTEMPTS_TRY_LATER':
+            message = 'O SOD recebeu muitas tentativas de entrada. Aguarde antes de tentar novamente.'
         else:
-            message = 'O banco ou o serviço de login está indisponível. Confira a conexão.'
+            message = f'O serviço de login do SOD retornou HTTP {exc.code}. Confira se é possível entrar pelo painel.'
+        desktop_event('error', message=message)
+    except FirebaseError as exc:
+        if exc.label == '42501' or exc.code in (401, 403):
+            message = 'O SOD não liberou o acesso à fila. Confira o código da empresa, a confirmação do e-mail e o perfil do Piloto.'
+        else:
+            message = f'A conexão com a fila do SOD retornou HTTP {exc.code}. Confira a conexão e tente novamente.'
         desktop_event('error', message=message)
     except (OSError, ValueError, RuntimeError) as exc:
         desktop_event('error', message=str(exc) if not isinstance(exc, OSError) else 'Confira a conexão e os arquivos do robô.')

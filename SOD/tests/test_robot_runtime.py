@@ -7,16 +7,36 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
+from urllib.error import HTTPError
 
 from selenium.common.exceptions import InvalidSessionIdException, WebDriverException
 
 from nexo.executor import (CLIENT_LOOKUP_FIELDS, PROTHEUS_PRODUCTS, PROTHEUS_SUBMIT, ErpOrderDialogError, ErpSaveRejected, ErpSessionCloseError, ItemProcessingError, OrderDataError,
                            ProfileError, SubmissionPaused, browser_data_dir, profile_health)
-from nexo.firebase_queue import FirebaseError, FirestoreQueue
+from nexo.firebase_queue import FirebaseError, FirebaseLoginError, FirestoreQueue
 from robo_firebase import BrBrandRunner, CloudRunner, desktop_main
 
 
 class FirestorePilotAccessTests(unittest.TestCase):
+    def test_desktop_distinguishes_invalid_sod_credentials_from_denied_queue_access(self):
+        body = b'{"error":{"status":"INVALID_ARGUMENT","message":"INVALID_LOGIN_CREDENTIALS"}}'
+        error = HTTPError('https://example.test', 400, 'Bad Request', None, io.BytesIO(body))
+        with patch('nexo.firebase_queue.urllib.request.urlopen', side_effect=error):
+            with self.assertRaises(FirebaseLoginError) as rejected:
+                FirestoreQueue({'projectId':'test','apiKey':'fake-key'}, 'sod@example.test', 'example-secret')
+        for failure, expected in (
+                (rejected.exception, 'O SOD recusou o e-mail ou a senha.'),
+                (FirebaseError(403, 'PERMISSION_DENIED'), 'O SOD não liberou o acesso à fila.')):
+            with self.subTest(reason=failure.label):
+                payload = {'command':'connect','email':'sod@example.test','password':'example-secret'}
+                with patch('robo_firebase.sys.stdin', io.StringIO(json.dumps(payload))), \
+                        patch('robo_firebase.queue_config'), patch('robo_firebase.open_queue', side_effect=failure), \
+                        patch('robo_firebase.SeleniumExecutor') as executor, patch('robo_firebase.desktop_event') as events:
+                    self.assertEqual(desktop_main(SimpleNamespace()), 1)
+                executor.assert_not_called()
+                self.assertIn(expected, events.call_args.kwargs['message'])
+                self.assertNotIn(payload['password'], events.call_args.kwargs['message'])
+
     def test_administrator_binds_the_company_without_overwriting_the_profile(self):
         queue = FirestoreQueue.__new__(FirestoreQueue)
         queue.database = 'https://firestore.example.test/v1/projects/test/databases/(default)/documents'

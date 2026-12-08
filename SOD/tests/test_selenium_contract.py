@@ -800,6 +800,25 @@ class SeleniumContractTests(unittest.TestCase):
         self.assertNotIn(secret, str(error.exception))
         self.assertEqual(self.driver.elements['client'].value, '')
 
+    def test_unexpected_browser_failure_reports_erp_login_step_without_field_value(self):
+        self.profile['login_steps'] = [{
+            'action':'fill', 'by':'id', 'selector':'client', 'typing':'paced_native',
+            'label':'preencher usuário do Protheus', 'value':'{{username}}',
+        }]
+        self.path.write_text(json.dumps(self.profile))
+        secret = 'test-only-username'
+
+        def execute_script(script, *args):
+            if 'maxLength' in script:
+                raise ValueError(secret)
+            return 0
+
+        with patch.object(self.driver, 'execute_script', side_effect=execute_script):
+            with self.assertRaisesRegex(ProfileError, 'preencher usuário do Protheus.*ValueError') as error:
+                SeleniumExecutor(self.path, self.root/'evidence', lambda _:self.driver,
+                                 credentials={'username':secret}).check_access(self.stage)
+        self.assertNotIn(secret, str(error.exception))
+
     def test_preview_fills_all_products_even_with_legacy_profile(self):
         self.profile['allow_submit']=False
         self.profile.pop('success')

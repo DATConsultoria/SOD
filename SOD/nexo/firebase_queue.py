@@ -27,6 +27,10 @@ class FirebaseError(RuntimeError):
         self.label = label
 
 
+class FirebaseLoginError(FirebaseError):
+    """Firebase rejected the desktop sign-in request."""
+
+
 def request(url, payload=None, method='GET', token=None, form=False, extra_headers=None):
     headers = {'Accept': 'application/json', **(extra_headers or {})}
     data = None
@@ -42,7 +46,9 @@ def request(url, payload=None, method='GET', token=None, form=False, extra_heade
     except urllib.error.HTTPError as exc:
         try:
             body = json.load(exc)
-            label = body.get('code') or body.get('error', {}).get('status') or ''
+            details = body.get('error', {})
+            reason = re.match(r'([A-Z][A-Z0-9_]+)(?:\s*:|$)', str(details.get('message', '')))
+            label = body.get('code') or (reason[1] if reason else details.get('status')) or ''
         except (ValueError, AttributeError):
             label = ''
         raise FirebaseError(exc.code, label or f'Firebase retornou HTTP {exc.code}.') from None
@@ -79,8 +85,11 @@ class FirestoreQueue:
     def __init__(self, config, email, password):
         self.api_key = urllib.parse.quote(config['apiKey'], safe='')
         self.project = config['projectId']
-        auth = request(f'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={self.api_key}',
-                       {'email': email, 'password': password, 'returnSecureToken': True}, 'POST')
+        try:
+            auth = request(f'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={self.api_key}',
+                           {'email': email, 'password': password, 'returnSecureToken': True}, 'POST')
+        except FirebaseError as error:
+            raise FirebaseLoginError(error.code, error.label) from None
         self.uid = auth['localId']
         self.email = auth['email'].lower()
         self.id_token = auth['idToken']

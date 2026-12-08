@@ -2354,6 +2354,11 @@ class SeleniumExecutor:
                             f'O navegador interrompeu a etapa “{step["label"]}” ({type(exc).__name__}).'
                         ) from exc
                     raise
+                except Exception as exc:
+                    if not login_flow or isinstance(exc, ProfileError):
+                        raise
+                    label = step.get('label') or 'acesso ao ERP'
+                    raise ProfileError(f'Falha na etapa “{label}” ({type(exc).__name__}).') from exc
 
         def open_erp():
             retryable={

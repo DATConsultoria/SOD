@@ -780,11 +780,16 @@ class SeleniumExecutor:
                 error = OrderDataError if protecting else ProfileError
                 raise error(f'O Protheus abriu uma tela fora da rotina de pedidos. {blocked_screen["label"]}')
 
-        dialog_selector='[role="alertdialog"], [role="dialog"][aria-modal="true"], dialog[open], wa-dialog[opened]'
+        dialog_selector='[role="alertdialog"], [aria-modal="true"], dialog[open], wa-dialog[opened], wa-dialog[open]'
+        news_notice=re.compile(r'^(?:NOVIDADES (?:DO PRODUTO|DA ROTINA)|TOTVS NEWS)\b')
+
+        def dialog_title(dialog):
+            return normalize_note(dialog.get_attribute('title') or dialog.get_attribute('aria-label') or
+                                  dialog.get_attribute('caption') or '')
 
         def warning_text(dialog, title=None):
             if title is None:
-                title=normalize_note(dialog.get_attribute('title') or '')
+                title=dialog_title(dialog)
             contents=driver.execute_script(r"""
                 const [popup,surfaces]=arguments;
                 const scopes=[popup];
@@ -818,9 +823,9 @@ class SeleniumExecutor:
             own_text='' if contents and contents['nested'] else dialog.text
             return title,captions,normalize_note(' '.join((title,own_text,captions)))
 
-        def close_warning(popup, marker=None, *, allow_acknowledge=False):
+        def close_warning(popup, marker=None, *, allow_acknowledge=False, require_explicit_close=False):
             if not in_erp_document():
-                return False
+                return None if require_explicit_close else False
 
             def closed(_):
                 try:
@@ -867,7 +872,7 @@ class SeleniumExecutor:
                             const labels=[button.getAttribute('caption'),button.getAttribute('aria-label'),name,
                                 button.innerText,button.textContent,button.value,button.title].map(label=>
                                 label?.replace(/<[^>]*>/g,'').replace(/\s+/g,' ').trim().toUpperCase());
-                            if(labels.includes('FECHAR'))return 2;
+                            if(labels.some(label=>['FECHAR','FECHAR JANELA','CLOSE','CLOSE DIALOG'].includes(label)))return 2;
                             return argumentsAllowAcknowledge && (labels.includes('OK') || labels.includes('ENTENDI')) ? 1 : 0;
                         }
                         const roots=[popup];
@@ -879,6 +884,15 @@ class SeleniumExecutor:
                         }
                         const buttons=[...new Set(roots.flatMap(root=>[...root.querySelectorAll(selector)]))]
                             .filter(button=>owner(button)===popup && visible(button));
+                        const argumentsAllowAcknowledge=arguments[3];
+                        if(arguments[1]==='notice'){
+                            const formControls='input:not([type=button],[type=hidden],[type=reset],[type=submit]),select,textarea,'+
+                                '[contenteditable=true],[role=textbox],[role=grid],wa-tgrid,wa-tgetdados';
+                            const hasFields=roots.some(root=>[...root.querySelectorAll(formControls)].some(field=>
+                                owner(field)===popup && field.getClientRects().length &&
+                                getComputedStyle(field).visibility==='visible'));
+                            return !hasFields && buttons.some(button=>namedClose(button)===2);
+                        }
                         const ascend=(node,target)=>{
                             for(let current=node;current;current=parent(current)){
                                 if(current===target)return true;
@@ -901,7 +915,6 @@ class SeleniumExecutor:
                         }
                         if(arguments[1]==='accessible')return buttons.filter(button=>pointerPosition(button));
                         const signed=arguments[2];
-                        const argumentsAllowAcknowledge=arguments[3];
                         const priority=Math.max(0,...buttons.map(namedClose));
                         const hosts=[...new Set(buttons.filter(button=>
                             signed?button===signed:priority && namedClose(button)===priority).map(component))];
@@ -977,6 +990,9 @@ class SeleniumExecutor:
                 except WebDriverException:
                     return False
 
+            if require_explicit_close and not warning_control('notice'):
+                return None
+
             # Um clique aceito pelo Selenium pode não fechar o aviso no WebApp.
             # As alternativas ficam restritas ao mesmo botão, dentro do aviso.
             for method in ('native','dom','component','component-event','browser-pointer','pointer','keyboard-enter','keyboard'):
@@ -1032,7 +1048,7 @@ class SeleniumExecutor:
                 try:
                     if not dialog.is_displayed():
                         continue
-                    title=normalize_note(dialog.get_attribute('title') or '')
+                    title=dialog_title(dialog)
                     if title.startswith(('PEDIDOS DE VENDA - ','TOTVS MANUFATURA')):
                         continue
                     _,captions,text=warning_text(dialog,title)
@@ -1048,22 +1064,35 @@ class SeleniumExecutor:
                             stage('Aviso de resolução do Protheus fechado. Continuando a preparação.')
                             return
                         raise ProfileError('Não foi possível fechar o aviso de resolução do Protheus.')
-                    if not (record_blocked or invalid_delivery or save_rejected or rejection) and dialog.get_attribute('role')!='alertdialog' and not re.match(
-                            r'^(?:AVISOS?|ALERTA|ATENCAO|ADVERTENCIA|ERROS?|MENSAGEM|VALIDACAO|RESOLUCAO|TAMANHO DA TELA)\b',title):
-                        if not (re.search(r'\b(?:HELP|PROBLEMA)\s*:',captions,re.I) or
-                                re.match(r'^(?:HELP|PROBLEMA)\s*:',detail)):
-                            continue
+                    informational=news_notice.match(detail)
+                    known_warning=bool(informational or record_blocked or invalid_delivery or save_rejected or rejection
+                        or dialog.get_attribute('role')=='alertdialog'
+                        or re.match(r'^(?:AVISOS?|ALERTA|ATENCAO|ADVERTENCIA|ERROS?|MENSAGEM|VALIDACAO|RESOLUCAO|TAMANHO DA TELA)\b',title)
+                        or re.search(r'\b(?:HELP|PROBLEMA)\s*:',captions,re.I)
+                        or re.match(r'^(?:HELP|PROBLEMA)\s*:',detail))
                     # Registre a mensagem ainda aberta: depois de fechar a janela,
                     # a captura da ficha não mostra a causa da interrupção.
-                    if protecting and order is not None:
+                    if known_warning and not informational and protecting and order is not None:
                         try:
                             capture_order_evidence(driver,self.evidence_dir/f"{order['id']}-aviso-{int(time.time())}.png")
                         except Exception:
                             pass
-                    marker=locked_record if record_blocked else PROTHEUS_SAVE_REJECTION if save_rejected else help_code if rejection else None
-                    allow_acknowledge=bool(marker or invalid_delivery or re.search(r'\b(?:ERRO|HELP|PROBLEMA)\s*:',detail)
-                                           or re.match(r'^ERROS?\b',title))
-                    closed=close_warning(dialog,marker,allow_acknowledge=allow_acknowledge)
+                    marker=(news_notice if informational else locked_record if record_blocked else
+                            PROTHEUS_SAVE_REJECTION if save_rejected else help_code if rejection else None)
+                    allow_acknowledge=bool(known_warning and not informational and
+                                           (marker or invalid_delivery or re.search(r'\b(?:ERRO|HELP|PROBLEMA)\s*:',detail)
+                                            or re.match(r'^ERROS?\b',title)))
+                    closed=close_warning(dialog,marker,allow_acknowledge=allow_acknowledge,
+                                         require_explicit_close=not known_warning)
+                    if closed is None:
+                        continue
+                    if closed and informational:
+                        stage('Janela de novidades do Protheus fechada. Continuando a operação.')
+                        continue
+                    if closed and not known_warning and not protecting and not re.search(
+                            r'\b(?:ERROS?|FALHOU|FALHA|INVALID[OA]S?|RECUSAD[OA]|EXPIRAD[OA]|BLOQUEAD[OA]|ACESSO NEGADO|NAO FOI POSSIVEL|NAO ENCONTRAD[OA])\b',detail):
+                        stage('Janela do Protheus fechada. Continuando o acesso.')
+                        continue
                     if not protecting and re.search(r'\b(?:RESOLUCAO|TAMANHO DA TELA|DIMENSOES DA TELA)\b',text):
                         raise ProfileError(f'O Protheus exibiu um aviso de resolução ou tamanho da tela. Etapa: {label}.')
                     close_status='Aviso do Protheus fechado.' if closed else 'O aviso não fechou. Encerrando a ficha.'
@@ -2078,8 +2107,8 @@ class SeleniumExecutor:
                 raise ProfileError('As etapas de conferência devem apenas ler os campos.')
             require_credential_origin(step)
             check_blocked_screen()
-            if protecting:
-                check_erp_dialog(step.get('label','preparar o pedido'),item=item)
+            if protecting or action!='find_document':
+                check_erp_dialog(step.get('label','preparar o pedido' if protecting else 'acesso ao ERP'),item=item)
             wait=WebDriverWait(driver,int(step.get('timeout',profile.get('timeout',30))))
             if action=='default_content':
                 driver.switch_to.default_content();protect_submission();return

@@ -13,7 +13,7 @@ RequestExecutionLevel user
 !define DATA "$LOCALAPPDATA\SOD Pedidos Novo"
 !define MENU "$SMPROGRAMS\${PRODUCT}"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SODPedidosNovo"
-!define INSTALLER_VERSION "1.7.82"
+!define INSTALLER_VERSION "1.7.83"
 !define MIN_FREE_MB 256
 
 Name "${PRODUCT}"

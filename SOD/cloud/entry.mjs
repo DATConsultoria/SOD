@@ -72,7 +72,7 @@ async function selectWorkspace(user) {
       throw accessError('O acesso desta conta à empresa não foi autorizado. Confira com o administrador.');
     }
     if (access.perfil === 'piloto') throw accessError('Use esta conta na janela do Piloto de Pedidos no computador da empresa.');
-    if (!['operador','consulta'].includes(access.perfil)) throw accessError('O perfil de acesso à empresa é inválido.');
+    if (!['administrador','operador','consulta'].includes(access.perfil)) throw accessError('O perfil de acesso à empresa é inválido.');
     return access;
   };
   const access = check(await getDocFromServer(membership));

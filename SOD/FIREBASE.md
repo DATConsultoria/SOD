@@ -18,7 +18,7 @@ Para **Provadores da venda (1 a cada 6)**, conecte o Piloto 1.7.56 ou superior c
 
 O cadastro da empresa fica em `users/{id da operação}/empresa/cadastro`. O Firestore registra o nome e o código junto com o cadastro em uma transação. `nomes_empresa` garante a exclusividade do nome na criação e na alteração. `codigos_empresa` vincula o código ao identificador interno. As representações e seus perfis de leitura continuam nas configurações da operação. A versão hospedada mostra os 500 pedidos mais recentes no histórico e na exportação CSV. A fila é consultada separadamente. A importação online aceita até 1.000 produtos por arquivo.
 
-- **Administrador**: conta proprietária da fila. Gerencia cadastros, configurações, acessos e pedidos.
+- **Administrador** gerencia pedidos, cadastros, configurações e acessos da empresa, além de conectar o Piloto de Pedidos. A conta proprietária já tem esse perfil e pode convidar outros administradores em Configurações → Acessos da equipe.
 - **Operador**: importa, corrige e envia pedidos. Pode consultar os cadastros e acompanhar a fila.
 - **Consulta**: visualiza pedidos, histórico e cadastros.
 - **Piloto**: conta usada no aplicativo do robô. Pode ler e processar a fila da empresa vinculada.
@@ -27,7 +27,7 @@ O cadastro da empresa fica em `users/{id da operação}/empresa/cadastro`. O Fir
 
 1. Extraia o ZIP e execute `SOD-Novo-Setup.exe` no Windows 10 ou 11 de 64 bits. [Download para Windows](https://sod-pedidos-dd4a22ca.web.app/downloads/salesorderdesk-windows.zip)
 2. Abra **SOD Pedidos Novo** na área de trabalho ou **SOD Novo** no menu Iniciar. O executável `SOD Pedidos.exe` abre o Firebase em uma janela própria pelo Microsoft Edge WebView2. Use a mesma conta do site.
-3. Na máquina que acessa o ERP, abra **salesorderdesk → Piloto de Pedidos** no menu Iniciar ou no menu do aplicativo Windows. Importe o perfil do ambiente, informe os acessos do Protheus e do vendedor e use **Testar acesso ao ERP**. Para conectar a fila, entre com a conta **Piloto** ou com a conta administradora da mesma empresa, informe o código de 10 dígitos e clique em **Conectar robô**. O instalador inclui Python e as bibliotecas do robô.
+3. Na máquina que acessa o ERP, abra **salesorderdesk → Piloto de Pedidos** no menu Iniciar ou no menu do aplicativo Windows. Importe o perfil do ambiente, informe os acessos do Protheus e do vendedor e use **Testar acesso ao ERP**. Para conectar a fila, entre com a sua conta **Piloto** ou **Administrador** e com o e-mail verificado, informe o código de 10 dígitos da empresa e clique em **Conectar robô**. Para usar um administrador convidado, instale a versão 1.7.81 ou superior. O instalador inclui Python e as bibliotecas do robô.
 4. Em **Configurações → Piloto de Pedidos**, confira a conexão. Quem tem acesso de operador pode enviar planilhas de outro computador com a própria conta. Os pedidos aguardam enquanto o Piloto estiver indisponível ou a fila estiver pausada. Acompanhe o processamento em **Na fila** e consulte a conferência no detalhe do pedido. Com o salvamento automático desabilitado, o Piloto preenche a ficha e para antes de **Salvar**.
 
 Uma conta aceita um robô ativo por vez. Para rodar com outra conta, encerre o processo e inicie-o novamente com o novo acesso. O processo usa apenas conexões de saída para o Firebase e para o ERP.

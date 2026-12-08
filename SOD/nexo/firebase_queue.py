@@ -96,7 +96,7 @@ class FirestoreQueue:
                 document = request(f'{self.database}/codigos_empresa/{company_id}', token=self.get_token())
             except FirebaseError as error:
                 if error.code in (403, 404):
-                    raise ValueError('Confira o código da empresa e a autorização do perfil Piloto.') from None
+                    raise ValueError('Confira o código da empresa e a autorização do perfil Piloto ou Administrador.') from None
                 raise
             company_id = self.unpack(document)[0]['empresa']
         if not company_id or company_id == self.uid:
@@ -111,17 +111,18 @@ class FirestoreQueue:
                 document = request(membership, token=self.get_token())
             except FirebaseError as error:
                 if error.code in (403, 404):
-                    raise ValueError('A empresa precisa autorizar esta conta com o perfil Piloto e o e-mail deve estar verificado.') from None
+                    raise ValueError('A empresa precisa autorizar esta conta como Piloto ou Administrador e o e-mail deve estar verificado.') from None
                 raise
             data, version = self.unpack(document)
-            if data.get('perfil') != 'piloto' or data.get('usuario_id') not in ('', self.uid):
-                raise ValueError('Esta conta precisa do perfil Piloto na empresa informada.')
+            if data.get('perfil') not in ('piloto', 'administrador') or data.get('usuario_id') not in ('', self.uid):
+                raise ValueError('Esta conta precisa do perfil Piloto ou Administrador na empresa informada.')
             return data['usuario_id'], version, document['name']
 
         user_id, version, document_name = access()
         if not user_id:
-            fields = {'perfil': encode('piloto'), 'usuario_id': encode(self.uid)}
+            fields = {'usuario_id': encode(self.uid)}
             writes = [{'update': {'name': document_name, 'fields': fields},
+                       'updateMask': {'fieldPaths': ['usuario_id']},
                        'currentDocument': {'updateTime': version}}]
             try:
                 request(f'{self.database}:commit', {'writes': writes}, 'POST', self.get_token())

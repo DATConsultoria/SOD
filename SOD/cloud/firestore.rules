@@ -13,8 +13,8 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(empresa)/empresa/cadastro).data.get('nome_chave', '') != '';
     }
 
-    function dono(empresa) {
-      return titularVerificado(empresa) && empresaAtiva(empresa);
+    function administra(empresa) {
+      return (titularVerificado(empresa) && empresaAtiva(empresa)) || autorizado(empresa, ['administrador']);
     }
 
     function emailVerificado(email) {
@@ -33,6 +33,10 @@ service cloud.firestore {
         && empresaAtiva(empresa) && emailAtualDoCadastro(request.auth.uid);
     }
 
+    function podeAlterarCadastro(empresa) {
+      return titularVerificado(empresa) || autorizado(empresa, ['administrador']);
+    }
+
     function codigoNumerico(codigo) {
       return codigo is string && codigo.matches('[1-9][0-9]{9}');
     }
@@ -49,7 +53,7 @@ service cloud.firestore {
     function podeUsarCodigo(empresa) {
       let email = request.auth.token.email.lower();
       let vinculo = get(/databases/$(database)/documents/users/$(empresa)/acessos/$(email)).data;
-      return vinculo.perfil in ['operador', 'consulta', 'piloto']
+      return vinculo.perfil in ['administrador', 'operador', 'consulta', 'piloto']
         && vinculo.usuario_id in ['', request.auth.uid];
     }
 
@@ -86,8 +90,8 @@ service cloud.firestore {
       }
       allow get: if chave.matches('[\\p{L}\\p{N}]+( [\\p{L}\\p{N}]+)*') && resource == null;
       allow create: if request.resource.data.keys().hasOnly(['empresa'])
-        && titularVerificado(request.resource.data.empresa) && cadastroComNome(request.auth.uid);
-      allow delete: if titularVerificado(resource.data.empresa) && !cadastroComNome(request.auth.uid);
+        && podeAlterarCadastro(request.resource.data.empresa) && cadastroComNome(request.resource.data.empresa);
+      allow delete: if podeAlterarCadastro(resource.data.empresa) && !cadastroComNome(resource.data.empresa);
     }
 
     match /users/{empresa}/empresa/solicitacao {
@@ -119,9 +123,9 @@ service cloud.firestore {
         return getAfter(/databases/$(database)/documents/codigos_empresa/$(codigo)).data.empresa == empresa;
       }
 
-      allow get: if titularAutenticado(empresa) || autorizado(empresa, ['operador', 'consulta']);
+      allow get: if titularAutenticado(empresa) || autorizado(empresa, ['administrador', 'operador', 'consulta']);
       allow create: if titularVerificado(empresa) && empresaValida() && codigoDaEmpresa();
-      allow update: if titularVerificado(empresa) && empresaValida() && codigoDaEmpresa() && atualizaCadastro();
+      allow update: if podeAlterarCadastro(empresa) && empresaValida() && codigoDaEmpresa() && atualizaCadastro();
 
       function atualizaCadastro() {
         let chaveAnterior = resource.data.get('nome_chave', '');
@@ -136,7 +140,7 @@ service cloud.firestore {
     function acessoValido() {
       let dados = request.resource.data;
       return dados.keys().hasOnly(['perfil', 'usuario_id'])
-        && dados.perfil in ['operador', 'consulta', 'piloto'] && dados.usuario_id is string;
+        && dados.perfil in ['administrador', 'operador', 'consulta', 'piloto'] && dados.usuario_id is string;
     }
 
     function totalAcessos(empresa) {
@@ -151,20 +155,20 @@ service cloud.firestore {
     }
 
     match /users/{empresa}/acessos/{email} {
-      allow get: if dono(empresa) || (emailVerificado(email) && emailAtualDoCadastro(request.auth.uid));
-      allow list: if dono(empresa);
-      allow create: if dono(empresa) && email == email.lower()
+      allow get: if administra(empresa) || (emailVerificado(email) && emailAtualDoCadastro(request.auth.uid));
+      allow list: if administra(empresa);
+      allow create: if administra(empresa) && email == email.lower()
         && email.matches('[^/@ ]+@[^/@ ]+[.][^/@ ]+')
         && acessoValido() && request.resource.data.usuario_id == ''
         && ajustaVaga(empresa, email, 1, 'adicionar');
       allow update: if acessoValido() && (
-        (dono(empresa) && request.resource.data.usuario_id == resource.data.usuario_id)
+        (administra(empresa) && request.resource.data.usuario_id == resource.data.usuario_id)
         || (emailVerificado(email) && resource.data.usuario_id == ''
           && emailAtualDoCadastro(request.auth.uid)
           && request.resource.data.usuario_id == request.auth.uid
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usuario_id']))
       );
-      allow delete: if dono(empresa) && ajustaVaga(empresa, email, -1, 'revogar');
+      allow delete: if administra(empresa) && ajustaVaga(empresa, email, -1, 'revogar');
     }
 
     match /users/{empresa}/config/convites {
@@ -179,8 +183,8 @@ service cloud.firestore {
               && exists(convite) && !existsAfter(convite)));
       }
 
-      allow create: if dono(empresa) && alteraTotal(0);
-      allow update: if dono(empresa) && alteraTotal(resource.data.total);
+      allow create: if administra(empresa) && alteraTotal(0);
+      allow update: if administra(empresa) && alteraTotal(resource.data.total);
     }
 
     function aguardando(status) {
@@ -314,31 +318,31 @@ service cloud.firestore {
     }
 
     match /users/{empresa}/orders/{id} {
-      allow read: if dono(empresa) || autorizado(empresa, ['operador', 'consulta', 'piloto']);
+      allow read: if administra(empresa) || autorizado(empresa, ['operador', 'consulta', 'piloto']);
       allow create: if !request.resource.data.keys().hasAny(['prioridade_fila', 'revisao_prioridade', 'removido_em'])
         && (aguardando(request.resource.data.status) ? entradaNaFilaValida() && aptoParaFila(request.resource.data) : !('entrada_fila' in request.resource.data))
-        && (dono(empresa) || (autorizado(empresa, ['operador']) && inclusaoDeOperador(id)));
-      allow delete: if dono(empresa) && resource.data.status == 'confirmed' && resource.data.is_demo == false;
+        && (administra(empresa) || (autorizado(empresa, ['operador']) && inclusaoDeOperador(id)));
+      allow delete: if administra(empresa) && resource.data.status == 'confirmed' && resource.data.is_demo == false;
       allow update: if ordemDaFilaPreservada(empresa, id)
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['removido_em'])
-        && (dono(empresa)
+        && (administra(empresa)
         || (autorizado(empresa, ['operador']) && alteracaoDeOperador())
         || (autorizado(empresa, ['piloto']) && (alteracaoBrBrand() || alteracaoDoPiloto(empresa, id))));
     }
 
     match /users/{empresa}/{cadastro}/{id} {
       allow read: if cadastro in ['clients', 'products', 'product_keys']
-        && (dono(empresa) || autorizado(empresa, ['operador', 'consulta']));
-      allow write: if cadastro in ['clients', 'products', 'product_keys'] && dono(empresa);
+        && (administra(empresa) || autorizado(empresa, ['operador', 'consulta']));
+      allow write: if cadastro in ['clients', 'products', 'product_keys'] && administra(empresa);
     }
 
     match /users/{empresa}/config/{id} {
-      allow get: if dono(empresa)
+      allow get: if administra(empresa)
         || (id in ['settings', 'agent', 'agent_brbrand', 'prioridade_fila'] && autorizado(empresa, ['operador', 'consulta', 'piloto']))
         || (id == 'counter' && autorizado(empresa, ['operador']));
-      allow list: if dono(empresa);
-      allow delete: if dono(empresa) && !(id in ['convites', 'prioridade_fila']);
-      allow create, update: if !(id in ['convites', 'prioridade_fila']) && (dono(empresa) || (
+      allow list: if administra(empresa);
+      allow delete: if administra(empresa) && !(id in ['convites', 'prioridade_fila']);
+      allow create, update: if !(id in ['convites', 'prioridade_fila']) && (administra(empresa) || (
         id in ['agent', 'agent_brbrand'] && autorizado(empresa, ['piloto'])
         && request.resource.data.keys().hasOnly(['id', 'worker_id', 'last_seen', 'ready', 'browser', 'issues', 'versao_fila'])
       ));
@@ -356,7 +360,7 @@ service cloud.firestore {
           && get(pedido).data.status == 'queued' && getAfter(pedido).data.status == 'queued'
           && get(pedido).data.get('prioridade_fila', false) != getAfter(pedido).data.prioridade_fila;
       }
-      allow create, update: if (dono(empresa) || autorizado(empresa, ['operador'])) && atualizacaoValida();
+      allow create, update: if (administra(empresa) || autorizado(empresa, ['operador'])) && atualizacaoValida();
     }
 
     match /users/{empresa}/config/counter {

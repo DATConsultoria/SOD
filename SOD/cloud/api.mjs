@@ -251,7 +251,7 @@ export class CloudApi {
   async updateAccess(data, method) {
     const email = clean(data.email, 254).toLowerCase();
     if (!/^[^\s/@]+@[^\s/@]+\.[^\s/@]+$/.test(email)) throw Error('Informe um e-mail válido.');
-    if (method !== 'DELETE' && !['operador','consulta','piloto'].includes(data.perfil)) {
+    if (method !== 'DELETE' && !['administrador','operador','consulta','piloto'].includes(data.perfil)) {
       throw Error('Selecione um perfil de acesso.');
     }
     const ref = this.ref('acessos', email);

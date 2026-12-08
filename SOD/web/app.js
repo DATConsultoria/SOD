@@ -1374,7 +1374,7 @@ function memberPanel(email=''){
   const access=state.data.acl.acessos.find(row=>row.id===email);
   if(email&&!access)return toast('Acesso não encontrado.',true);
   if(!access&&accessCapacity().full)return toast('Limite de acessos atingido.',true);
-  const profiles=[['operador','Operador · importar, corrigir e enviar pedidos'],['consulta','Consulta · acompanhar pedidos e cadastros'],['piloto','Piloto · processar a fila no computador da empresa']];
+  const profiles=[['operador','Operador · importar, corrigir e enviar pedidos'],['administrador','Administrador · acesso completo e uso do robô'],['consulta','Consulta · acompanhar pedidos e cadastros'],['piloto','Piloto · processar a fila no computador da empresa']];
   openAccessEditor(access?'Editar acesso':'Adicionar acesso',`<form id="member-form">
     <input type="hidden" name="modo" value="${access?'editar':'novo'}">
     <div class="form-grid">

@@ -12,8 +12,43 @@ from selenium.common.exceptions import InvalidSessionIdException, WebDriverExcep
 
 from nexo.executor import (CLIENT_LOOKUP_FIELDS, PROTHEUS_PRODUCTS, PROTHEUS_SUBMIT, ErpOrderDialogError, ErpSaveRejected, ErpSessionCloseError, ItemProcessingError, OrderDataError,
                            ProfileError, SubmissionPaused, browser_data_dir, profile_health)
-from nexo.firebase_queue import FirebaseError
+from nexo.firebase_queue import FirebaseError, FirestoreQueue
 from robo_firebase import BrBrandRunner, CloudRunner, desktop_main
+
+
+class FirestorePilotAccessTests(unittest.TestCase):
+    def test_administrator_binds_the_company_without_overwriting_the_profile(self):
+        queue = FirestoreQueue.__new__(FirestoreQueue)
+        queue.database = 'https://firestore.example.test/v1/projects/test/databases/(default)/documents'
+        queue.uid = 'conta-convidada'
+        queue.email = 'admin@example.test'
+        queue.get_token = Mock(return_value='test-token')
+        queue.owner_url = f'{queue.database}/users/{queue.uid}'
+        company_record = {'name': 'codigos_empresa/1234567890', 'updateTime': '1',
+                          'fields': {'empresa': {'stringValue': 'empresa-da-fila'}}}
+
+        for profile in ('administrador', 'piloto', 'operador', 'consulta'):
+            with self.subTest(profile=profile):
+                queue.owner_url = f'{queue.database}/users/{queue.uid}'
+                access = {'name': 'users/empresa-da-fila/acessos/admin@example.test', 'updateTime': '2',
+                          'fields': {'perfil': {'stringValue': profile}, 'usuario_id': {'stringValue': ''}}}
+                with patch('nexo.firebase_queue.request', side_effect=[company_record, access, {}]) as fetch:
+                    if profile in ('operador', 'consulta'):
+                        with self.assertRaisesRegex(ValueError, 'Piloto ou Administrador'):
+                            queue.select_company('1234567890')
+                        self.assertEqual(fetch.call_count, 2)
+                        self.assertTrue(queue.owner_url.endswith('/users/conta-convidada'))
+                        continue
+                    queue.select_company('1234567890')
+
+                self.assertTrue(queue.owner_url.endswith('/users/empresa-da-fila'))
+                request_url, payload, method, token = fetch.call_args.args
+                self.assertEqual((request_url, method, token), (f'{queue.database}:commit', 'POST', 'test-token'))
+                self.assertEqual(payload['writes'], [{
+                    'update': {'name': access['name'], 'fields': {'usuario_id': {'stringValue': queue.uid}}},
+                    'updateMask': {'fieldPaths': ['usuario_id']},
+                    'currentDocument': {'updateTime': access['updateTime']},
+                }])
 
 
 class RobotRuntimeTests(unittest.TestCase):

@@ -268,7 +268,8 @@ function showLogin(mode = 'signin', address = undefined) {
     ? (!auth.currentUser && correctionSession?.email ? '<div class="access-links"><button type="button" id="resume-correction">Continuar cadastro</button></div>' : '') + (supabase
       ? '<div class="access-links"><button type="button" id="access-signup">Criar conta</button></div>'
       : '<section class="access-register" aria-labelledby="first-access-title"><h2 id="first-access-title">Primeiro acesso</h2><div><button type="button" class="btn" id="access-register-company">Cadastrar empresa</button><button type="button" class="btn" id="access-join-company">Criar conta com convite</button></div></section>')
-    : '<div class="access-links"><button type="button" id="access-login">Voltar para entrar</button>'
+    : '<div class="access-links"><button type="button" id="access-login">'
+      + (joinCompany ? 'Já tenho conta' : 'Voltar para entrar') + '</button>'
       + (createCompany ? '<button type="button" id="access-recover">Já comecei o cadastro</button>' : '') + '</div>';
   const [title, description, label] = accessModes[mode];
   authPage(title, description, fields, label, links);
@@ -348,6 +349,12 @@ function showLogin(mode = 'signin', address = undefined) {
         await signIn(email, password, mode === 'signin' ? data.has('remember') : undefined);
       }
     } catch (error) {
+      if (joinCompany && error.code === 'auth/email-already-in-use') {
+        showLogin('signin', email);
+        message('Este e-mail já tem uma conta. Entre com a senha cadastrada para acessar a empresa.');
+        document.getElementById('access-password').focus();
+        return;
+      }
       message(authMessage(error, 'Não foi possível concluir o acesso. Tente novamente.'), true);
     } finally {
       changingCredentials = false;

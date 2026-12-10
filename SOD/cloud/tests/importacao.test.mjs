@@ -72,6 +72,66 @@ test('o perfil anterior da Payot mantém a venda na fila e deixa a remessa dispo
   assert.equal(records.get(`orders/${remittance.id}`).status,'queued');
 });
 
+test('salva o tipo da bonificação Payot e aguarda um Piloto que saiba selecioná-lo', async () => {
+  const parsed = parseRows([['Descrição','Código Payot','QTD VD','QTD BNF'],['Base','49102',12,6]]);
+  const bonusMetadata = {...metadata,modalities:['bonus']};
+  assert.equal(prepareOrders(parsed,bonusMetadata,'pedido.csv')[0].bonus_type,'B2');
+  assert.throws(() => prepareOrders(parsed,{...bonusMetadata,bonus_type:'B11'},'pedido.csv'),/tipo de bonificação válido/);
+
+  const records = new Map();
+  const key = ref => `${ref.group}/${ref.id}`;
+  const storage = {transaction: task => task({
+    get: async ref => ({data: () => records.get(key(ref))}),
+    set: (ref, value) => records.set(key(ref), value)
+  })};
+  const api = new CloudApi(null, 'teste', storage);
+  const company = await api.dispatch('empresas','POST',{nome:'Payot'});
+  const agent = {ready:true,last_seen:new Date().toISOString(),versao_fila:6};
+  records.set('config/agent',agent);
+  records.set('config/settings',{...records.get('config/settings'),bonus_enabled:true});
+  const request = {
+    empresa_id:company.id, filename:'Pedido Payot.csv', send:true,
+    content:Buffer.from('DESCRIÇÃO;CÓDIGO PAYOT;QTD VD;QTD BNF\nBase;49102;0;6\n').toString('base64'),
+    metadata:{...bonusMetadata,bonus_type:'B10'}
+  };
+  const {ids:[id],pilot_message} = await api.dispatch('import','POST',request);
+  const order = records.get(`orders/${id}`);
+  assert.equal(order.bonus_type,'B10');
+  assert.equal(order.status,'ready');
+  assert.match(pilot_message,/tipo de bonificação/);
+  await assert.rejects(api.dispatch('import','POST',{...request,metadata:bonusMetadata}),/dados diferentes/);
+  records.set('config/agent',{...agent,versao_fila:7});
+  await api.enqueue([id],'selenium');
+  assert.equal(records.get(`orders/${id}`).status,'queued');
+  assert.equal(records.get(`orders/${id}`).bonus_type,'B10');
+});
+
+test('bonificação sozinha usa a quantidade do pedido e não cria venda ou provadores', () => {
+  const parsed = parseRows([['Produto','Código Payot','Qt. Pedida'],['Sabonete','5813',6]]);
+  const [order,...others] = prepareOrders(parsed,{
+    ...metadata,modalities:['bonus'],gerar_provadores_payot:true,bonus_type:'B7'
+  },'pedido.csv');
+  assert.equal(others.length,0);
+  assert.equal(order.modality,'bonus');
+  assert.equal(order.bonus_type,'B7');
+  assert.deepEqual(order.items.map(item => [item.supplied_target,item.qty]),[['5813',6]]);
+});
+
+test('bonificação respeita zero informado na coluna QTD BNF', () => {
+  const parsed = parseRows([['Produto','Código Payot','QTD VD','QTD BNF'],['Sabonete','5813',6,0]]);
+  assert.deepEqual(prepareOrders(parsed,{...metadata,modalities:['bonus']},'pedido.csv'),[]);
+});
+
+test('uma importação mista sem quantidades bonificadas não gera uma venda sozinha', async () => {
+  const api = new CloudApi(null,'teste',{
+    transaction: () => assert.fail('A importação inválida não deve abrir uma transação.')
+  });
+  await assert.rejects(api.import(
+    parseRows([['Produto','Código Payot','Qt. Pedida'],['Sabonete','5813',6]]),
+    {...metadata,modalities:['normal','bonus']},'pedido.csv','payot'
+  ),/Nenhum pedido de bonificação foi gerado/);
+});
+
 test('a planilha Payot por loja exige uma coluna de loja e ignora o total geral', () => {
   const header = ['Linha','Código Payot','Descrição','EAN13','L1 ZM','L3 GG MATRIZ','Total Geral'];
   const sheets = [{sheet:'Pedido por Loja',data:[['PEDIDO PAYOT'],header,

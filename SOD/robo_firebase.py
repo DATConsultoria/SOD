@@ -121,7 +121,7 @@ class CloudRunner:
         health = self.health()
         queue_version = 5 if health['ready'] and health.get('lookup_customer') else 2
         if queue_version == 5 and health.get('payot_tester'):
-            queue_version = 6
+            queue_version = 7  # Remessa Payot com seleção de tipo de bonificação.
         if self.block_reason and health['ready']:
             health = {**health, 'ready': False, 'issues': [self.block_reason, *health['issues']]}
         session = self.windows[0].selenium if self.windows else self.selenium

@@ -1,7 +1,9 @@
 # SOD
 Sales Order Desk
 
-[Baixar o instalador para Windows (v1.7.83)](https://github.com/DATConsultoria/SOD/releases/download/v1.7.83/SOD-Novo-Setup-1.7.83.exe)
+[Baixar o SOD para Windows (v1.7.86)](https://github.com/DATConsultoria/SOD/releases/download/v1.7.86/SOD-Pedidos-Windows-1.7.86.zip)
+
+Extraia o ZIP inteiro e abra **SOD Pedidos.exe**. Abra o **Piloto de Pedidos** pelo menu do aplicativo e importe o perfil fornecido pela sua empresa se for a primeira configuração.
 
 **Versão online** disponível em [salesorderdesk](https://sod-pedidos-dd4a22ca.web.app). A operação online usa Firebase Authentication, Firestore e um robô rodando no Windows. Veja os passos no [guia da versão Firebase](FIREBASE.md). A versão abaixo usa o banco local para funcionar no mesmo computador do robô.
 

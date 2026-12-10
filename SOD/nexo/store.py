@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .importer import (PAYOT_TESTER_RATIO, clean, digits, generated_payot_tester, import_metadata,
-                       is_tester, payot_tester_code, product_name, quantity, valid_cnpj)
+                       is_tester, payot_bonus_type, payot_tester_code, product_name, quantity, valid_cnpj)
 from .empresas import listar_empresas, salvar_empresa
 
 
@@ -48,6 +48,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, seq INTEGER UNIQUE NOT NULL, batch_id TEXT NOT NULL REFERENCES batches(id), reference TEXT NOT NULL, filename TEXT NOT NULL, supplier TEXT NOT NULL, client_name TEXT NOT NULL, cnpj TEXT NOT NULL, client_code TEXT NOT NULL, client_shop TEXT NOT NULL, destination TEXT NOT NULL, delivery_date TEXT NOT NULL, note TEXT NOT NULL, modality TEXT NOT NULL, status TEXT NOT NULL, items TEXT NOT NULL, issues TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, external_ref TEXT NOT NULL DEFAULT '', execution_mode TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, stage TEXT NOT NULL DEFAULT '', submission_started INTEGER NOT NULL DEFAULT 0, is_demo INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL);
             ''')
+            db.execute('BEGIN IMMEDIATE')
+            if not any(column['name'] == 'bonus_type' for column in db.execute('PRAGMA table_info(orders)')):
+                db.execute("ALTER TABLE orders ADD COLUMN bonus_type TEXT NOT NULL DEFAULT ''")
             for key,value in DEFAULT_SETTINGS.items():
                 db.execute('INSERT OR IGNORE INTO settings VALUES (?,?)',(key,json.dumps(value)))
             interrupted = db.execute("SELECT id,execution_mode FROM orders WHERE status='running'").fetchall()
@@ -242,7 +245,14 @@ class Store:
         if _db is None:
             with self.lock, self.db() as db:
                 db.execute('BEGIN IMMEDIATE')
-                return self.import_orders(parsed,metadata,filename,is_demo,_db=db)
+                result = self.import_orders(parsed,metadata,filename,is_demo,_db=db)
+                supplier = clean(metadata.get('supplier') or parsed.get('metadata',{}).get('supplier') or 'PAYOT').upper()
+                if supplier == 'PAYOT' and 'bonus' in metadata.get('modalities', []):
+                    ids = result['ids']
+                    slots = ','.join('?' for _ in ids)
+                    if not db.execute(f"SELECT 1 FROM orders WHERE modality='bonus' AND id IN ({slots}) LIMIT 1", ids).fetchone():
+                        raise ValueError('Nenhum pedido de bonificação foi gerado. Confira as quantidades da planilha.')
+                return result
         groups = parsed.get('order_groups') or []
         if groups:
             if clean(metadata.get('supplier') or parsed.get('metadata',{}).get('supplier') or 'PAYOT').upper() != 'PAYOT':
@@ -277,10 +287,15 @@ class Store:
         modalities = metadata.get('modalities',['normal'])
         if not isinstance(modalities,list) or any(mode not in ('normal','bonus','tester') for mode in modalities):
             raise ValueError('Selecione ao menos uma modalidade válida.')
+        modalities = list(dict.fromkeys(modalities))
         explicit_testers = any(is_tester(row) for row in parsed['items'])
         supplier = clean(metadata.get('supplier','PAYOT')).upper()
-        generate_payot = supplier == 'PAYOT' and metadata.get('gerar_provadores_payot') is True and not explicit_testers
-        if (explicit_testers or generate_payot) and 'tester' not in modalities:
+        bonus_only = supplier == 'PAYOT' and modalities == ['bonus']
+        use_order_qty_for_bonus = (bonus_only and 'bonus_qty' not in parsed.get('mapping', {})
+                                   and not any(row['bonus_qty'] > 0 for row in parsed['items']))
+        bonus_type = payot_bonus_type(metadata.get('bonus_type')) if supplier == 'PAYOT' and 'bonus' in modalities else ''
+        generate_payot = not bonus_only and supplier == 'PAYOT' and metadata.get('gerar_provadores_payot') is True and not explicit_testers
+        if not bonus_only and (explicit_testers or generate_payot) and 'tester' not in modalities:
             modalities = [*modalities, 'tester']
         if not modalities:
             raise ValueError('Selecione ao menos uma modalidade válida.')
@@ -297,14 +312,14 @@ class Store:
             items=[]
             for row in parsed['items']:
                 detected = is_tester(row)
-                if (mode != 'tester' and detected) or (mode == 'tester' and explicit_testers and not detected):
+                if (not bonus_only and mode != 'tester' and detected) or (mode == 'tester' and explicit_testers and not detected):
                     continue
                 payot = mode == 'tester' and generate_payot
                 if mode == 'tester' and not detected and not payot and row.get('permite_provador') is False:
                     continue
-                if mode == 'bonus':
+                if mode == 'bonus' and not use_order_qty_for_bonus:
                     source_qty = row['bonus_qty']
-                elif detected:
+                elif mode == 'tester' and detected:
                     source_qty = row['sale_qty'] or row['bonus_qty']
                 else:
                     source_qty = row['sale_qty']
@@ -323,6 +338,8 @@ class Store:
             if parsed.get('leitura'):
                 items[0]['dados_origem'] = {**items[0].get('dados_origem', {}), 'documento':parsed['leitura']}
             order={'id':uuid.uuid4().hex,'batch_id':batch_id,'reference':reference,'filename':filename,'supplier':clean(metadata.get('supplier','PAYOT')).upper(), 'client_name':clean(metadata.get('client_name')), 'cnpj':digits(metadata.get('cnpj')), 'client_code':clean(metadata.get('client_code')), 'client_shop':clean(metadata.get('client_shop')), 'destination':clean(metadata.get('destination')), 'delivery_date':clean(metadata.get('delivery_date')), 'note':clean(metadata.get('note')), 'modality':mode,'items':items,'is_demo':int(is_demo)}
+            if mode == 'bonus' and bonus_type:
+                order['bonus_type'] = bonus_type
             self.validate(order,settings,products)
             prepared.append(order)
         if not prepared:
@@ -330,7 +347,11 @@ class Store:
         db = _db
         existing=db.execute('SELECT id FROM batches WHERE fingerprint=?',(fingerprint,)).fetchone()
         if existing:
-            records=db.execute("SELECT id,modality FROM orders WHERE batch_id=? AND status != 'cancelled'",(existing['id'],)).fetchall()
+            records=db.execute("SELECT id,modality,bonus_type FROM orders WHERE batch_id=? AND status != 'cancelled'",(existing['id'],)).fetchall()
+            if any(order.get('bonus_type') for order in prepared) and any(
+                    row['modality'] == 'bonus' and payot_bonus_type(row['bonus_type']) != bonus_type
+                    for row in records):
+                raise Conflict('Já existe um pedido com esta referência e outro tipo de bonificação.')
             current={row['modality']:row['id'] for row in records}
             replacements=[{**order,'batch_id':existing['id']} for order in prepared if order['modality'] not in current]
             if not replacements:

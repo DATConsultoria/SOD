@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
@@ -10,12 +11,32 @@ using Microsoft.Web.WebView2.WinForms;
 
 [assembly: AssemblyTitle("SOD Pedidos")]
 [assembly: AssemblyProduct("SOD Pedidos")]
-[assembly: AssemblyVersion("1.7.83.0")]
-[assembly: AssemblyFileVersion("1.7.83.0")]
+[assembly: AssemblyVersion("1.7.86.0")]
+[assembly: AssemblyFileVersion("1.7.86.0")]
 
 internal sealed class NexoWindow : Form
 {
     private static readonly Uri Home = new Uri("https://sod-pedidos-dd4a22ca.web.app/");
+#if BUNDLED_PANEL
+    private static readonly Dictionary<string, string> BundledFiles = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        { "/index.html", "text/html; charset=utf-8" },
+        { "/access.css", "text/css; charset=utf-8" },
+        { "/administration.css", "text/css; charset=utf-8" },
+        { "/responsive.css", "text/css; charset=utf-8" },
+        { "/styles.css", "text/css; charset=utf-8" },
+        { "/app.js", "text/javascript; charset=utf-8" },
+        { "/cloud.js", "text/javascript; charset=utf-8" },
+        { "/transformar.js", "text/javascript; charset=utf-8" },
+        { "/pdf.worker.min.mjs", "text/javascript; charset=utf-8" },
+        { "/modelo.csv", "text/csv; charset=utf-8" },
+        { "/assets/sod-mark.png", "image/png" },
+        { "/assets/fluxo-mark.png", "image/png" },
+        { "/assets/geist.woff2", "font/woff2" },
+        { "/assets/geist-mono.woff2", "font/woff2" },
+    };
+    private string bundledPanelHeaders;
+#endif
     private const string RuntimePage = "https://developer.microsoft.com/microsoft-edge/webview2/";
     private const string PilotExecutable = "Fluxo Pedidos.exe";
     private readonly WebView2 browser = new WebView2 { Dock = DockStyle.Fill };
@@ -84,6 +105,11 @@ internal sealed class NexoWindow : Form
                 if (IsDisposed) return;
                 await browser.EnsureCoreWebView2Async(environment);
                 if (IsDisposed) return;
+#if BUNDLED_PANEL
+                browser.CoreWebView2.AddWebResourceRequestedFilter(Home.AbsoluteUri + "*",
+                    CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
+                browser.CoreWebView2.WebResourceRequested += ServeBundledPanel;
+#endif
                 browser.CoreWebView2.NavigationStarting += OnNavigationStarting;
                 browser.CoreWebView2.NewWindowRequested += OnNewWindow;
                 browser.CoreWebView2.NavigationCompleted += (_, args) => UpdateNavigation(args.IsSuccess, args.WebErrorStatus);
@@ -104,6 +130,39 @@ internal sealed class NexoWindow : Form
             initializing = false;
         }
     }
+
+#if BUNDLED_PANEL
+    private void ServeBundledPanel(object sender, CoreWebView2WebResourceRequestedEventArgs args)
+    {
+        Uri request;
+        if (args.Request.Method != "GET" || !Uri.TryCreate(args.Request.Uri, UriKind.Absolute, out request) ||
+            request.Scheme != Home.Scheme || request.Host != Home.Host || request.Port != Home.Port)
+        {
+            return;
+        }
+        string path = request.AbsolutePath == "/" ? "/index.html" : request.AbsolutePath;
+        string mime;
+        if (!BundledFiles.TryGetValue(path, out mime)) return;
+
+        string folder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PainelLocal");
+        try
+        {
+            if (bundledPanelHeaders == null)
+                bundledPanelHeaders = File.ReadAllText(Path.Combine(folder, "headers.txt"));
+            string file = Path.Combine(folder, path.Substring(1).Replace('/', Path.DirectorySeparatorChar));
+            string headers = "Content-Type: " + mime + "\r\nCache-Control: no-store\r\n" + bundledPanelHeaders;
+            args.Response = browser.CoreWebView2.Environment.CreateWebResourceResponse(
+                new MemoryStream(File.ReadAllBytes(file), false), 200, "OK", headers);
+        }
+        catch (IOException error)
+        {
+            Trace.TraceError(error.ToString());
+            args.Response = browser.CoreWebView2.Environment.CreateWebResourceResponse(
+                new MemoryStream(), 503, "Painel local indisponível", "Cache-Control: no-store");
+            ShowStatus("O painel local está incompleto. Reinstale o SOD com o pacote atualizado.", true);
+        }
+    }
+#endif
 
     private void OnNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs args)
     {

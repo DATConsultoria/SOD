@@ -5,6 +5,19 @@ const integrationCopy=value=>String(value??'').replace(/Robô TOTVS/gi,'Piloto d
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const statusNames={ready:'Pronto',pending:'Pendente',queued:'Na fila',running:'Processando',simulated:'Simulado',confirmed:'Enviado',failed:'Falhou',review:'Conferir envio',cancelled:'Cancelado'};
 const modes={normal:'Venda',bonus:'Bonificação',tester:'Provador'};
+const payotBonusTypes={
+  B1:'Inauguração e introdução de marca e produtos – Enxoval',
+  B2:'Catálogo e Tabloides',
+  B3:'Espaços, móveis específicos das lojas, fachadas e luminosos',
+  B4:'Campanha de vendas para balconistas',
+  B5:'Ação de vendas – Preços promocionais',
+  B6:'Produtos transformados em provadores',
+  B7:'Brinde',
+  B8:'Amostra grátis',
+  B9:'Rebaixa de preço',
+  B10:'Reembolso ST'
+};
+const defaultPayotBonusType='B2';
 const state={data:null,view:'orders',filter:'all',search:'',orderRepresentation:'',catalogSearch:'',clientRepresentation:'',selected:new Set(),catalog:'clients',menu:false,file:null,parsed:null,mapping:{},metadata:{},busy:'',importResult:null,syncError:'',empresaId:'',companySearch:''};
 let panelReturnFocus=null,toastTimer=null,pollTimer=null;
 let workspaceRevision=0;
@@ -96,7 +109,10 @@ function saveImportDraft(){
   const form=$('#metadata-form');
   if(!form||state.busy==='save')return;
   const data=new FormData(form);
-  const common=Object.fromEntries([...data].filter(([name])=>!name.startsWith('group-')&&name!=='gerar_provadores_payot'));
+  const payotMode=data.get('payot_modality');
+  const modalities=payotMode==='mixed'?['normal','bonus']:payotMode?[payotMode]:data.getAll('modalities');
+  const common=Object.fromEntries([...data].filter(([name])=>!name.startsWith('group-')&&
+    !['modalities','payot_modality','gerar_provadores_payot'].includes(name)));
   if(data.has('cnpj'))common.cnpj=cnpjDigits(data.get('cnpj'));
   const recipients=[...form.querySelectorAll('[data-import-group]')];
   if(recipients.length)common.order_customers=Object.fromEntries(recipients.map(section=>{
@@ -105,7 +121,7 @@ function saveImportDraft(){
     fields.cnpj=cnpjDigits(fields.cnpj);
     return [row,fields];
   }));
-  state.metadata={...state.metadata,...common,modalities:data.getAll('modalities'),
+  state.metadata={...state.metadata,...common,modalities,
     ...(state.parsed&&data.has('gerar_provadores_payot')?{gerar_provadores_payot:true}:{})};
 }
 function go(view,filter='all'){
@@ -791,7 +807,12 @@ function importMetadata(){
   const brBrand=onlinePanel&&brBrandRepresentation();
   const testers=state.parsed?.items.filter(item=>item.is_tester)||[];
   const payot=(currentCompany()?.fornecedor||m.supplier)==='PAYOT';
-  const canGeneratePayot=!state.parsed||!testers.length&&state.parsed.items.some(item=>item.sale_qty>=6);
+  const modalities=m.modalities||['normal'];
+  const bonusSelected=modalities.includes('bonus');
+  const bonusOnly=bonusSelected&&!modalities.includes('normal');
+  const payotMode=bonusOnly?'bonus':bonusSelected?'mixed':'normal';
+  const bonusType=m.bonus_type||defaultPayotBonusType;
+  const canGeneratePayot=!bonusOnly&&(!state.parsed||!testers.length&&state.parsed.items.some(item=>item.sale_qty>=6));
   const testerCount=formatCount(testers.length);
   return `
     <form id="metadata-form" aria-labelledby="import-data-title">
@@ -821,11 +842,22 @@ function importMetadata(){
           ${currentCompany()?field('Representação / fornecedor','supplier',currentCompany().fornecedor,'text','readonly'):supplierField(m.supplier??'')}
           ${!brBrand?`<div class="field full">
             <span>Modalidades</span>
-            <div class="modality-options">${[['normal','Venda normal'],['bonus','Bonificação']].map(([key,label])=>`
-              <label class="check-option"><input type="checkbox" name="modalities" value="${key}" ${(m.modalities||['normal']).includes(key)?'checked':''}>${label}</label>`).join('')}
-              ${payot?`<label class="check-option"><input type="checkbox" name="gerar_provadores_payot" ${canGeneratePayot?((m.gerar_provadores_payot??!batch)?'checked':''):'disabled'}>Provadores da venda (1 a cada 6)</label>`:''}</div>
+            <div class="modality-options">${payot
+              ?[['normal','Venda normal'],['bonus','Bonificação'],['mixed','Venda e bonificação']].map(([key,label])=>`
+                <label class="radio-option"><input type="radio" id="payot-modality-${key}" name="payot_modality" value="${key}" ${payotMode===key?'checked':''}>${label}</label>`).join('')
+              :[['normal','Venda normal'],['bonus','Bonificação']].map(([key,label])=>`
+                <label class="check-option"><input type="checkbox" name="modalities" value="${key}" ${modalities.includes(key)?'checked':''}>${label}</label>`).join('')}
+              ${payot&&!bonusOnly?`<label class="check-option"><input type="checkbox" name="gerar_provadores_payot" ${canGeneratePayot?((m.gerar_provadores_payot??!batch)?'checked':''):'disabled'}>Provadores da venda (1 a cada 6)</label>`:''}</div>
           </div>`:''}
-          ${testers.length?`<p class="field full notice info" role="status">${testerCount} ${testers.length===1?'linha de provador identificada':'linhas de provador identificadas'} automaticamente. O SOD separa esses itens em um pedido de provadores.</p>`:''}
+          ${payot?`<div class="field full" ${bonusSelected?'':'hidden'}>
+            <label for="bonus_type">Tipo de bonificação</label>
+            <select id="bonus_type" name="bonus_type" ${bonusSelected?'':'disabled'}>
+              ${Object.entries(payotBonusTypes).map(([code,label])=>
+                `<option value="${code}"${code===bonusType?' selected':''}>${code} – ${label}</option>`).join('')}
+            </select>
+            ${bonusOnly?'<small>Usa a coluna QTD BNF quando ela existe. Em planilhas com uma única coluna de quantidade, usa a quantidade do pedido.</small>':''}
+          </div>`:''}
+          ${testers.length?`<p class="field full notice info" role="status">${testerCount} ${testers.length===1?'linha de provador identificada':'linhas de provador identificadas'}. ${payot&&bonusOnly?'Confira essas linhas antes de enviar a bonificação.':'O SOD separa esses itens em um pedido de provadores.'}</p>`:''}
           <div class="field full"><label for="note">Observação para a nota</label><textarea id="note" name="note">${esc(m.note)}</textarea></div>
         </div>
       </fieldset>
@@ -1024,6 +1056,13 @@ async function createOrder(send = false){
   }
   const revision=workspaceRevision;
   const {file,mapping,metadata}=state;
+  if(currentCompany()?.fornecedor==='PAYOT'&&metadata.modalities.includes('bonus')&&metadata.modalities.includes('normal')
+      &&!state.parsed.items.some(item=>item.bonus_qty>0&&!item.is_tester)){
+    return toast('Para enviar venda e bonificação, informe as quantidades bonificadas na coluna QTD BNF.',true);
+  }
+  if(currentCompany()?.fornecedor==='PAYOT'&&metadata.modalities.length===1&&metadata.modalities[0]==='bonus'){
+    metadata.gerar_provadores_payot=false;
+  }
   if($('#metadata-form').elements.namedItem('gerar_provadores_payot')?.disabled)metadata.gerar_provadores_payot=false;
   state.busy='save';
   renderImportPanel();
@@ -1549,6 +1588,8 @@ function detailContent(order){
   const editable=canOperate()&&['ready','pending','failed'].includes(order.status);
   const orderId=esc(order.id);
   const brBrand=order.execution_mode==='brbrand';
+  const bonusType=order.supplier==='PAYOT'&&order.modality==='bonus'
+    ?order.bonus_type||defaultPayotBonusType:'';
   const details=[
     ...(window.nexoCloud?[]:[['Cliente', 'client_name', order.client_name]]),
     ['CNPJ', 'cnpj', order.cnpj],
@@ -1574,6 +1615,7 @@ function detailContent(order){
     <div class="detail-summary">
       <div>
         <p class="detail-modality">${modes[order.modality]||'Pedido'}${brBrand?' · Mobagile':order.is_demo?' · Exemplo fictício':''}</p>
+        ${bonusType?`<p class="subtext">Tipo de bonificação · ${esc(bonusType)} – ${esc(payotBonusTypes[bonusType])}</p>`:''}
         <h3>${esc(orderClient(order))}</h3>
         <p class="subtext detail-reference">${esc([order.reference,order.filename].filter(Boolean).join(' · '))}</p>
       </div>
@@ -1765,6 +1807,11 @@ document.addEventListener('click',async event=>{const el=event.target.closest('[
 }catch(e){toast(e.message,true)}finally{el.removeAttribute('aria-busy')}});
 document.addEventListener('change',async event=>{
   const el=event.target;
+  if(el.matches('#metadata-form [name="payot_modality"]')){
+    saveImportDraft();
+    renderImportPanel();
+    return;
+  }
   if(el.id==='payot-catalog-file'){
     $('#payot-catalog-apply').disabled=true;
     $('#payot-catalog-status').textContent='';

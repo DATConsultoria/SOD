@@ -1,13 +1,18 @@
 param(
-    [Parameter(Mandatory)][string]$NsisCompiler,
+    [string]$NsisCompiler,
     [Parameter(Mandatory)][string]$WebView2Sdk,
     [Parameter(Mandatory)][string]$BuildDirectory,
-    [string]$Python = "$PSScriptRoot\..\.venv\Scripts\python.exe"
+    [string]$Python = "$PSScriptRoot\..\.venv\Scripts\python.exe",
+    [switch]$BundlePanel,
+    [switch]$Portable
 )
 
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path "$PSScriptRoot\..").Path
-$compiler = (Resolve-Path $NsisCompiler).Path
+if (!$Portable) {
+    if (!$NsisCompiler) { throw 'Informe o compilador NSIS ou use -Portable.' }
+    $compiler = (Resolve-Path $NsisCompiler).Path
+}
 $sdk = (Resolve-Path $WebView2Sdk).Path
 $pythonExe = (Resolve-Path $Python).Path
 $assemblyPath = Join-Path $sdk 'lib\net462'
@@ -19,7 +24,29 @@ $icon = Join-Path $PSScriptRoot 'sod.ico'
 
 Push-Location $project
 try {
-    & $csc /nologo /target:winexe /platform:x64 /optimize+ /define:TRACE /codepage:65001 "/out:$payload\SOD Pedidos.exe" `
+    $panelDefines = 'TRACE'
+    $panelNsi = @()
+    if ($BundlePanel) {
+        $panelDist = Join-Path $build 'panel-dist'
+        & node "$project\cloud\build.mjs" $panelDist
+        if ($LASTEXITCODE -ne 0) { throw 'Falha ao preparar o painel do instalador.' }
+        $panel = (New-Item -ItemType Directory -Path "$payload\PainelLocal" -Force).FullName
+        $panelAssets = (New-Item -ItemType Directory -Path "$panel\assets" -Force).FullName
+        foreach ($name in @('index.html','app.js','cloud.js','transformar.js','pdf.worker.min.mjs',
+                           'access.css','administration.css','responsive.css','styles.css','modelo.csv')) {
+            Copy-Item -LiteralPath "$panelDist\$name" -Destination $panel -Force
+        }
+        foreach ($name in @('sod-mark.png','fluxo-mark.png','geist.woff2','geist-mono.woff2','geist-license.txt')) {
+            Copy-Item -LiteralPath "$panelDist\assets\$name" -Destination $panelAssets -Force
+        }
+        $hosting = (Get-Content -LiteralPath "$project\firebase.json" -Raw -Encoding UTF8 | ConvertFrom-Json).hosting[0]
+        $headers = $hosting.headers | Where-Object { $_.source -eq '**' } | Select-Object -ExpandProperty headers |
+            Where-Object { $_.key -ne 'Cache-Control' } | ForEach-Object { "$($_.key): $($_.value)" }
+        [IO.File]::WriteAllText("$panel\headers.txt", ($headers -join "`r`n"))
+        $panelDefines += ',BUNDLED_PANEL'
+        $panelNsi = @('/DBUNDLED_PANEL')
+    }
+    & $csc /nologo /target:winexe /platform:x64 /optimize+ "/define:$panelDefines" /codepage:65001 "/out:$payload\SOD Pedidos.exe" `
         "/win32icon:$icon" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
         "/reference:$assemblyPath\Microsoft.Web.WebView2.Core.dll" `
         "/reference:$assemblyPath\Microsoft.Web.WebView2.WinForms.dll" "$PSScriptRoot\NexoPedidos.cs"
@@ -94,7 +121,11 @@ O painel mostra as pendências do perfil que ainda precisam ser configuradas.
         Copy-Item -LiteralPath "$pythonBase\LICENSE.txt" -Destination "$payload\Nexo-Robo\Python-LICENSE.txt" -Force
     }
 
-    & $compiler /V3 /INPUTCHARSET UTF8 "/DPAYLOAD=$payload" "/DOUTPUT=$setup" "/DPROFILE=$profile" "$PSScriptRoot\setup.nsi"
+    if ($Portable) {
+        Get-Item -LiteralPath $payload
+        return
+    }
+    & $compiler /V3 /INPUTCHARSET UTF8 "/DPAYLOAD=$payload" "/DOUTPUT=$setup" "/DPROFILE=$profile" @panelNsi "$PSScriptRoot\setup.nsi"
     if ($LASTEXITCODE -ne 0) { throw 'Falha ao compilar o instalador.' }
     Get-Item -LiteralPath $setup
 }

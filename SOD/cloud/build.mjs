@@ -2,10 +2,12 @@ import {build} from 'esbuild';
 import {copyFile, cp, mkdir, readFile, writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {join} from 'node:path';
+import {join, resolve} from 'node:path';
 
 const base = fileURLToPath(new URL('../', import.meta.url));
-const dist = join(base, 'firebase-dist');
+const customDist = process.argv[2];
+const dist = customDist ? resolve(customDist) : join(base, 'firebase-dist');
+const pdfAssets = customDist ? dist : join(base, 'web');
 const supabase = await readFile(join(base, 'cloud', 'supabase-config.json'), 'utf8').then(text => JSON.parse(text.replace(/^\uFEFF/, '')), error => {
   if (error.code === 'ENOENT') return null;
   throw error;
@@ -15,11 +17,13 @@ if (supabase && (!/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(supabase.url) ||
   throw Error('Use a URL do projeto e a chave publicável do Supabase.');
 }
 await mkdir(dist, {recursive:true});
-await build({entryPoints:[join(base,'cloud','transformar.mjs')], outfile:join(base,'web','transformar.js'), bundle:true, minify:true,
+await build({entryPoints:[join(base,'cloud','transformar.mjs')], outfile:join(pdfAssets,'transformar.js'), bundle:true, minify:true,
   format:'iife', platform:'browser', target:'es2022', legalComments:'eof'});
-await copyFile(join(base,'cloud','node_modules','pdfjs-dist','build','pdf.worker.min.mjs'),join(base,'web','pdf.worker.min.mjs'));
-await copyFile(join(base,'web','transformar.js'),join(dist,'transformar.js'));
-await copyFile(join(base,'web','pdf.worker.min.mjs'),join(dist,'pdf.worker.min.mjs'));
+await copyFile(join(base,'cloud','node_modules','pdfjs-dist','build','pdf.worker.min.mjs'),join(pdfAssets,'pdf.worker.min.mjs'));
+if (!customDist) {
+  await copyFile(join(pdfAssets,'transformar.js'),join(dist,'transformar.js'));
+  await copyFile(join(pdfAssets,'pdf.worker.min.mjs'),join(dist,'pdf.worker.min.mjs'));
+}
 for (const filename of ['app.js','styles.css','responsive.css','administration.css']) {
   await copyFile(join(base,'web',filename),join(dist,filename));
 }

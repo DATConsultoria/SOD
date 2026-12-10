@@ -578,6 +578,78 @@ class SeleniumContractTests(unittest.TestCase):
         self.assertTrue(first.closed)
         self.assertFalse(first.submitted)
 
+    def test_payot_bonus_selects_the_exact_code_and_stops_before_save(self):
+        self.profile['modalities']['bonus']={'payot_remittance':True}
+        self.path.write_text(json.dumps(self.profile))
+
+        for metadata, expected in (({}, 'B2'), ({'bonus_type':'B1'}, 'B1'), ({'bonus_type':'B10'}, 'B10')):
+            with self.subTest(expected=expected):
+                driver=Driver()
+                actions=[]
+                combo_open=False
+                chooser_open=False
+
+                def element(text='', click=None, *, tag='div', title=''):
+                    return SimpleNamespace(text=text, tag_name=tag, value='', click=click,
+                                           is_displayed=lambda:True, is_enabled=lambda:True,
+                                           get_attribute=lambda name:title if name=='title' else None)
+
+                def open_combo():
+                    nonlocal combo_open
+                    combo_open=True
+
+                def open_chooser():
+                    nonlocal combo_open, chooser_open
+                    kind.value='B - Bonificado'
+                    combo_open=False
+                    chooser_open=True
+
+                def confirm():
+                    nonlocal chooser_open
+                    actions.append('Confirma')
+                    chooser_open=False
+                    nature.value='2 - Remessa'
+
+                kind=element(click=open_combo)
+                nature=element()
+                sheet=element(title='Pedidos de Venda - INCLUIR')
+                chooser=element(title='Escolha Tipo Bonificacao')
+                options=[element(label,lambda code=label.split('-',1)[0]:actions.append(code),tag='li')
+                         for label in ('B10-Reembolso ST','B1-Inauguração','B2-Catálogos e Tabloides')]
+                def script_result(script,*args):
+                    if script=='return self.origin':
+                        return 'http://127.0.0.1'
+                    if 'escolhatipobonifica' in script:
+                        self.assertIs(args[0],chooser)
+                        self.assertTrue(chooser_open)
+                        confirm()
+                        return True
+                    if ".split('>>>')" in script:
+                        target=args[0]
+                        if 'Escolha Tipo Bonifica' in target:
+                            if not chooser_open:
+                                return []
+                            return options if '>>>' in target else [chooser]
+                        if 'Pedidos de Venda - INCLUIR' in target:
+                            return [sheet]
+                        if combo_open and target.startswith('[role="option"]'):
+                            return [element('B - Bonificado',open_chooser,tag='li')]
+                        return []
+                    if 'const [dialog, label]' in script:
+                        return nature if args[1]=='Natureza' else kind
+                    if 'selectedOptions' in script:
+                        return [args[0].value]
+                    if 'const field = arguments[0]' in script:
+                        return args[0]
+
+                driver.execute_script=script_result
+                order={**self.order,'supplier':'PAYOT','modality':'bonus',**metadata}
+                with self.assertRaises(SubmissionPaused):
+                    SeleniumExecutor(self.path,self.root/'evidence',lambda _:driver).run(
+                        order,self.stage,stop_before_save=True)
+                self.assertEqual(actions,[expected,'Confirma'])
+                self.assertFalse(driver.submitted)
+
     def test_payot_remittance_confirms_p1_and_reuses_the_row_for_a_matching_tester(self):
         self.profile['modalities']['tester']={'payot_remittance':True}
         self.profile['prepare_all_items']=True

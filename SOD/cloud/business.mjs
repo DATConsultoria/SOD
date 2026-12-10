@@ -30,6 +30,7 @@ export function quantity(value) {
 }
 export const validCode = value => typeof value === 'string' && /^[a-zA-Z0-9._ /-]{1,60}$/.test(value) && Boolean(value.trim());
 export const payotTesterRatio = 6;
+export const defaultPayotBonusType = 'B2';
 export function payotTesterCode(code) {
   if (!validCode(code)) return '';
   if (!/[0-9]/.test(code)) return '';
@@ -206,17 +207,26 @@ export function prepareOrders(parsed, metadata, filename) {
   const modes = [...new Set(requested)];
   const explicitTesters = parsed.items.some(isTester);
   const supplier = clean(metadata.supplier || 'PAYOT', 40).toUpperCase();
-  const generatePayot = supplier === 'PAYOT' && metadata.gerar_provadores_payot === true && !explicitTesters;
-  if ((explicitTesters || generatePayot) && !modes.includes('tester')) modes.push('tester');
+  const bonusOnly = supplier === 'PAYOT' && modes.length === 1 && modes[0] === 'bonus';
+  const useOrderQtyForBonus = bonusOnly && !Object.hasOwn(parsed.mapping || {}, 'bonus_qty')
+    && !parsed.items.some(row => row.bonus_qty > 0);
+  const bonusType = supplier === 'PAYOT' && modes.includes('bonus')
+    ? metadata.bonus_type ?? defaultPayotBonusType : null;
+  if (bonusType !== null && (typeof bonusType !== 'string' || !/^B(?:[1-9]|10)$/.test(bonusType))) {
+    throw Error('Selecione um tipo de bonificação válido.');
+  }
+  const generatePayot = !bonusOnly && supplier === 'PAYOT' && metadata.gerar_provadores_payot === true && !explicitTesters;
+  if (!bonusOnly && (explicitTesters || generatePayot) && !modes.includes('tester')) modes.push('tester');
   if (!modes.length) throw Error('Selecione uma modalidade válida.');
   const header = {client_name:'', cnpj:'', client_code:'', client_shop:'', destination:'', delivery_date:'', note:'', ...headFields(metadata)};
   return modes.flatMap(modality => {
     const items = parsed.items.flatMap(row => {
       const detected = isTester(row);
-      if (modality !== 'tester' && detected || modality === 'tester' && explicitTesters && !detected) return [];
+      if ((!bonusOnly && modality !== 'tester' && detected) || (modality === 'tester' && explicitTesters && !detected)) return [];
       const payot = modality === 'tester' && generatePayot;
       if (modality === 'tester' && !detected && !payot && row.permite_provador === false) return [];
-      const qty = modality === 'bonus' ? row.bonus_qty : detected ? (row.sale_qty || row.bonus_qty) : row.sale_qty;
+      const qty = modality === 'bonus' && !useOrderQtyForBonus ? row.bonus_qty
+        : modality === 'tester' && detected ? (row.sale_qty || row.bonus_qty) : row.sale_qty;
       if (payot && qty < payotTesterRatio) return [];
       if (!qty && !row.input_errors.length) return [];
       return [{id: crypto.randomUUID(), row:row.row, description:row.description, ean:row.ean,
@@ -232,6 +242,7 @@ export function prepareOrders(parsed, metadata, filename) {
     if (!items.length) return [];
     if (parsed.leitura) items[0].dados_origem = {...items[0].dados_origem,documento:parsed.leitura};
     return [{...header, reference, filename:clean(filename), supplier, modality, items, is_demo:false,
+      ...(modality === 'bonus' && bonusType ? {bonus_type:bonusType} : {}),
       external_ref:'', execution_mode:'', submission_started:false, attempts:0, stage:'', created_at:now(), updated_at:now()}];
   });
 }

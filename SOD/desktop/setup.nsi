@@ -13,7 +13,7 @@ RequestExecutionLevel user
 !define DATA "$LOCALAPPDATA\SOD Pedidos Novo"
 !define MENU "$SMPROGRAMS\${PRODUCT}"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SODPedidosNovo"
-!define INSTALLER_VERSION "1.7.83"
+!define INSTALLER_VERSION "1.7.86"
 !define MIN_FREE_MB 256
 
 Name "${PRODUCT}"
@@ -99,6 +99,10 @@ Section "${PRODUCT}"
   File "${PAYLOAD}\WebView2-NOTICE.txt"
   SetOutPath "$INSTDIR\Nexo-Robo"
   File /r "${PAYLOAD}\Nexo-Robo\*"
+!ifdef BUNDLED_PANEL
+  SetOutPath "$INSTDIR\PainelLocal"
+  File /r "${PAYLOAD}\PainelLocal\*"
+!endif
 
   SetOutPath "${DATA}\config"
   SetOverwrite off
@@ -172,6 +176,7 @@ Section "Uninstall"
   Delete "$INSTDIR\WebView2-LICENSE.txt"
   Delete "$INSTDIR\WebView2-NOTICE.txt"
   RMDir /r "$INSTDIR\Nexo-Robo"
+  RMDir /r "$INSTDIR\PainelLocal"
   Delete "$INSTDIR\Desinstalar.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"

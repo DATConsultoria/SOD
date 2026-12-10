@@ -1,5 +1,5 @@
 import {collection, doc, getDocFromServer, getDocsFromServer, limit, onSnapshot, orderBy, query, runTransaction, serverTimestamp, startAfter, where} from 'firebase/firestore';
-import {addEvent, barcodeDigits, clean, csvReport, digest, digits, editable, generatedPayotTester, headFields, identifyBarcodeTesters, importMetadata, now, prepareOrders, quantity, settingsDefaults, today, validCnpj, validCode, validate} from './business.mjs';
+import {addEvent, barcodeDigits, clean, csvReport, defaultPayotBonusType, digest, digits, editable, generatedPayotTester, headFields, identifyBarcodeTesters, importMetadata, now, prepareOrders, quantity, settingsDefaults, today, validCnpj, validCode, validate} from './business.mjs';
 import {parseFile,analyzeCompanyFile} from './spreadsheet.mjs';
 import {listCompanies,saveCompany,selectedCompany,bindCompany} from './empresas.mjs';
 import {organizationRef, saveOrganizationRecord} from './organizacao.mjs';
@@ -26,7 +26,9 @@ const legacyCustomerIssues = new Set(['Informe o nome do cliente.', 'Informe có
 const hasLegacyCustomerIssue = order => order?.status === 'pending'
   && order.issues?.some(issue => legacyCustomerIssues.has(issue));
 const needsPayotRemittance = order => order.supplier === 'PAYOT' && ['tester','bonus'].includes(order.modality);
-const canQueueOrder = (order, agent) => (!needsPayotRemittance(order) || agent?.versao_fila >= 6) && (order.cnpj
+const needsPayotBonusSelection = order => order.supplier === 'PAYOT' && order.modality === 'bonus';
+const canQueueOrder = (order, agent) =>
+  (!needsPayotRemittance(order) || agent?.versao_fila >= (needsPayotBonusSelection(order) ? 7 : 6)) && (order.cnpj
   ? (order.client_name || resolvesCustomerName(agent))
     && ((order.client_code && order.client_shop) || customerLookupSupported(agent))
   : validCode(order.client_code) && (agent?.versao_fila || 0) >= 5);
@@ -47,6 +49,9 @@ function pilotQueueIssue(order, agent) {
   }
   if (payot && !(agent?.versao_fila >= 6)) {
     return 'O Piloto conectado ainda não informou suporte a remessas Payot. Atualize o Piloto no computador que acessa o Protheus.';
+  }
+  if (needsPayotBonusSelection(order) && !(agent?.versao_fila >= 7)) {
+    return 'Atualize o Piloto para selecionar o tipo de bonificação da Payot no Protheus e tente enviar novamente.';
   }
   return order.cnpj ? PILOT_LOOKUP_REQUIRED : PILOT_CODE_REQUIRED;
 }
@@ -69,7 +74,8 @@ function importContent(order) {
   ]);
   return JSON.stringify(isBrBrand(order.supplier)
     ? [header, items, brBrandFields(order), (order.items||[]).map(item=>[item.brbrand_discount ?? null,item.brbrand_search_tester === true])]
-    : [header, items]);
+    : [header, items, ...(needsPayotBonusSelection(order) && order.bonus_type && order.bonus_type !== defaultPayotBonusType
+      ? [order.bonus_type] : [])]);
 }
 
 function queueOrder(order, arrival) {
@@ -319,6 +325,9 @@ export class CloudApi {
       return prepareOrders(single,{...customer,...common,cnpj:manualCnpj,client_code:manualCode,client_shop:clean(entered.client_shop),
         client_name:customer.client_name || group.client_name},filename);
     }) : brBrand ? prepareBrBrandOrders(parsed, metadata, filename) : prepareOrders(identified, metadata, filename);
+    if (supplier === 'PAYOT' && common.modalities?.includes('bonus') && !orders.some(needsPayotBonusSelection)) {
+      throw Error('Nenhum pedido de bonificação foi gerado. Confira as quantidades da planilha.');
+    }
     if (!orders.length) throw Error('Não há quantidades para as modalidades selecionadas.');
     if (orders.length > 100) throw Error('Limite de 100 pedidos por importação. Divida a planilha em arquivos menores.');
     const keys = await Promise.all(orders.map(order => digest(JSON.stringify([

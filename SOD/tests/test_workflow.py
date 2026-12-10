@@ -102,12 +102,35 @@ class WorkflowTests(unittest.TestCase):
         orders=[self.store.order(id_) for id_ in result['ids']]
         bymode={o['modality']:o for o in orders}
         self.assertEqual(bymode['normal']['units'],12)
+        self.assertEqual(bymode['bonus']['bonus_type'],'B2')
         self.assertEqual(bymode['bonus']['units'],6)
         self.assertEqual(bymode['tester']['units'],2)
         self.assertEqual(bymode['tester']['items'][0]['target_code'],'58603')
         self.assertEqual(bymode['tester']['status'],'pending')
         self.store.save_settings({'tester_enabled':True,'bonus_enabled':True})
         self.assertTrue(all(self.store.order(id_)['status']=='ready' for id_ in result['ids']))
+
+    def test_payot_bonus_type_is_persisted_without_duplicating_the_order(self):
+        metadata={**self.meta,'modalities':['bonus'],'bonus_type':'B7'}
+        order=self.add(metadata)
+        self.assertEqual(self.store.order(order['id'])['bonus_type'],'B7')
+        self.assertTrue(self.store.import_orders(self.parsed,metadata,'pedido.csv')['duplicate'])
+        with self.assertRaisesRegex(Conflict,'outro tipo de bonificação'):
+            self.add({**metadata,'bonus_type':'B10'})
+        self.assertEqual(len(self.store.orders()),1)
+
+    def test_payot_bonus_only_uses_general_quantity_without_opening_sale_or_tester(self):
+        parsed=read_spreadsheet('pedido.csv',b'Produto;Codigo Payot;Qt. Pedida\nSabonete;5813;6\n')
+        metadata={**self.meta,'modalities':['bonus'],'gerar_provadores_payot':True,'bonus_type':'B7'}
+        order=self.add(metadata,parsed)
+        self.assertEqual((order['modality'],order['bonus_type'],order['units']),('bonus','B7',6))
+        self.assertEqual(len(self.store.orders()),1)
+
+    def test_mixed_payot_without_bonus_quantities_rolls_back_the_sale(self):
+        parsed=read_spreadsheet('pedido.csv',b'Produto;Codigo Payot;QTD VD;QTD BNF\nSabonete;5813;6;0\n')
+        with self.assertRaisesRegex(ValueError,'Nenhum pedido de bonificação foi gerado'):
+            self.add({**self.meta,'modalities':['normal','bonus']},parsed)
+        self.assertFalse(self.store.orders())
 
     def test_tester_remainder_requires_review(self):
         self.product();self.store.save_settings({'tester_enabled':True})

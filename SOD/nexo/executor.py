@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .documento import contexto_documento, contexto_item
-from .importer import generated_payot_tester, valid_cnpj
+from .importer import generated_payot_tester, payot_bonus_type, valid_cnpj
 
 MAX_ERP_WINDOWS = 3
 
@@ -575,6 +575,7 @@ class SeleniumExecutor:
         if stop_before_save:
             profile['allow_submit']=False
         payot_remittance=False
+        bonus_type=None
         modality_settings={}
         if order is not None:
             modality=order['modality']
@@ -584,6 +585,11 @@ class SeleniumExecutor:
                 payot_remittance=supports_payot_remittance(profile,modality)
                 if not payot_remittance:
                     raise OrderDataError('O perfil ativo do Piloto não é compatível com remessas Payot.')
+                if modality=='bonus':
+                    try:
+                        bonus_type=payot_bonus_type(order.get('bonus_type'))
+                    except ValueError as exc:
+                        raise OrderDataError(str(exc)) from exc
             elif modality not in modalities:
                 raise OrderDataError('A modalidade deste pedido não está configurada no perfil do Piloto.')
             elif modality_settings.get('payot_remittance') is True:
@@ -1579,7 +1585,18 @@ class SeleniumExecutor:
                 if active_control()==field and not chooser(driver):
                     field.send_keys(Keys.ENTER)
 
-        def option_reader(target, option):
+        def option_reader(target, option, *, by_bonus_code=False):
+            bonus_label=re.compile(rf'{re.escape(option)}(?:[ \t]*[-–—][ \t]*[^\r\n]+)?', re.I) if by_bonus_code else None
+            extra_bonus_label=re.compile(r'\bB(?:10|[1-9])[ \t]*[-–—]', re.I)
+
+            def matches_option(value):
+                if not by_bonus_code:
+                    return option_name(value or '') == option_name(option)
+                if not value:
+                    return False
+                text=value.strip()
+                return bool(bonus_label.fullmatch(text) and not extra_bonus_label.search(text[len(option):]))
+
             def find(_):
                 matches=elements(target) or []
                 preferred=[]
@@ -1588,28 +1605,93 @@ class SeleniumExecutor:
                     try:
                         tag=element.tag_name.lower()
                         role=(element.get_attribute('role') or '').lower()
-                        if tag in ('wa-combobox-item','wa-listbox-item','li') or role=='option':
+                        if tag in ('wa-combobox-item','wa-listbox-item','wa-listbox-option','li','option') or role in ('option','radio','listitem'):
                             preferred.append(element)
                         else:
                             fallback.append(element)
                     except StaleElementReferenceException:
                         continue
                 for element in preferred + fallback:
-                    if element.is_displayed() and element.is_enabled() and any(
-                            option_name(value or '') == option_name(option) for value in
-                            (element.get_attribute('caption'),element.text)):
-                        return element
+                    try:
+                        if element.is_displayed() and element.is_enabled() and any(matches_option(value) for value in
+                                (element.get_attribute('caption'),element.text,element.get_attribute('aria-label'),
+                                 element.get_attribute('value'))):
+                            return element
+                    except StaleElementReferenceException:
+                        continue
                 return False
             return find
+
+        def confirm_payot_bonus(wait, chooser):
+            def activate(_):
+                if not in_erp_document():
+                    raise ProfileError('A bonificação só pode ser confirmada no endereço do Protheus.')
+                check_blocked_screen()
+                dialog=chooser(driver)
+                if not dialog:
+                    return False
+                return driver.execute_script(r"""
+                    const dialog = arguments[0];
+                    const dialogSelector = 'wa-dialog, dialog, [role="dialog"], [role="alertdialog"]';
+                    const componentSelector = 'wa-button, wa-tbutton, [data-advpl="tbutton"]:not(button,input)';
+                    const buttonSelector = componentSelector + ',button,[role="button"],input[type="button"],input[type="submit"]';
+                    const normalize = text => String(text ?? '').normalize('NFD').toLowerCase().replace(/[^a-z]/g, '');
+                    const title = [dialog.title, dialog.getAttribute('caption'), dialog.getAttribute('aria-label')];
+                    if (!title.some(text => normalize(text).startsWith('escolhatipobonifica'))) return false;
+                    const parent = node => node.assignedSlot || node.parentElement || node.getRootNode().host;
+                    function owner(node) {
+                        for (let current = parent(node); current; current = parent(current)) {
+                            if (!current.matches(dialogSelector)) continue;
+                            const innerWrapper = current.localName !== 'dialog' && current.localName !== 'wa-dialog' &&
+                                current.getAttribute('role') === 'dialog' && current.getRootNode().host === dialog &&
+                                !current.title && !current.hasAttribute('aria-label');
+                            if (current === dialog || !innerWrapper) return current;
+                        }
+                        return null;
+                    }
+                    const shown = node => node.isConnected && node.getClientRects().length &&
+                        getComputedStyle(node).visibility === 'visible' &&
+                        !node.matches(':disabled,[disabled],[aria-disabled="true"]');
+                    const roots = [dialog];
+                    if (dialog.shadowRoot) roots.push(dialog.shadowRoot);
+                    for (const root of roots) {
+                        for (const node of root.querySelectorAll('*')) {
+                            if (node.shadowRoot && owner(node) === dialog) roots.push(node.shadowRoot);
+                        }
+                    }
+                    const buttons = roots.flatMap(root => [...root.querySelectorAll(buttonSelector)]);
+                    function control(node) {
+                        for (let current = node; current && current !== dialog; current = parent(current)) {
+                            if (current.matches(componentSelector)) return current;
+                        }
+                        return node;
+                    }
+                    const candidates = new Set(buttons.filter(node => owner(node) === dialog && shown(node) &&
+                        [node.getAttribute('caption'), node.getAttribute('aria-label'), node.title, node.value, node.textContent]
+                            .some(value => ['confirma','confirmar'].includes(normalize(value)))).map(control));
+                    if (candidates.size !== 1) return false;
+                    const [button] = candidates;
+                    if (!button.isConnected || button.matches(':disabled,[disabled],[aria-disabled="true"]')) return false;
+                    if (button.matches(componentSelector)) {
+                        button.dispatchEvent(new CustomEvent('wa-left-click', {bubbles:true, composed:true}));
+                    } else {
+                        button.click();
+                    }
+                    return true;
+                """,dialog)
+
+            wait.until(activate)
 
         def configure_payot_remittance(confirm):
             if not in_erp_document():
                 raise ProfileError('A natureza e o tipo de pedido devem ser conferidos no endereço do Protheus.')
             tester=order['modality']=='tester'
             expected='P - Provador' if tester else 'B - Bonificado'
-            modal=('wa-dialog[opened][title="Escolha Tipo Provador"], [opened][title*="Tipo Provador" i], '
-                   'dialog[open][aria-label*="Tipo Provador" i], '
-                   '[role="dialog"][aria-label*="Tipo Provador" i]')
+            title='Escolha Tipo Provador' if tester else 'Escolha Tipo Bonifica'
+            modal=(f'wa-dialog:is([opened],[open]):is([title*="{title}" i],[caption*="{title}" i]), '
+                   f'dialog[open]:is([title*="{title}" i],[aria-label*="{title}" i]), '
+                   f'[role="dialog"]:is([title*="{title}" i],[aria-label*="{title}" i])')
+            modal_target=('deep_css',modal)
             wait=WebDriverWait(driver,15,ignored_exceptions=(StaleElementReferenceException,))
             def selected(label, option):
                 return lambda _: (field := payot_combo(label)) and combo_matches(field,option)
@@ -1619,19 +1701,29 @@ class SeleniumExecutor:
                     step=f'selecionar Tipo Pedido {expected}'
                     stage(step)
                     choose_payot_combo(wait,'Tipo Pedido',expected)
+                    option='P1-Provador' if tester else bonus_type
+                    step=f'selecionar e confirmar {option}'
+                    stage(step)
+                    chooser=visible(modal_target)
+                    try:
+                        WebDriverWait(driver,2).until(chooser)
+                    except TimeoutException:
+                        enter_payot_type(wait,chooser,expected)
+                    wait.until(chooser)
+                    choose=('deep_css',modal+' >>> wa-combobox-item, wa-listbox-item, wa-listbox-option, '
+                            '[role="option"], [role="listitem"], [role="radio"], li, option, label, td, [caption], span, div')
+                    wait.until(option_reader(choose,option,by_bonus_code=not tester)).click()
                     if tester:
-                        step='selecionar e confirmar P1 - Provador'
+                        confirm_button=('deep_css',modal+' >>> wa-button, button, [role="button"], input[type="button"]')
+                        wait.until(option_reader(confirm_button,'Confirma')).click()
+                    else:
+                        step=f'acionar Confirma da bonificação {option}'
                         stage(step)
-                        chooser=visible(('deep_css',modal))
-                        try:
-                            WebDriverWait(driver,2).until(chooser)
-                        except TimeoutException:
-                            enter_payot_type(wait,chooser,expected)
-                        wait.until(chooser)
-                        choose=('deep_css',modal+' >>> wa-combobox-item, [role="option"], wa-listbox-item, li, [caption], option, span, div')
-                        wait.until(option_reader(choose,'P1-Provador')).click()
-                        wait.until(option_reader(('deep_css',modal+' >>> wa-button,button,[role="button"]'),'Confirma')).click()
-                        wait.until(lambda _: not has_displayed(('deep_css',modal)))
+                        confirm_payot_bonus(wait,chooser)
+                    wait.until(lambda _: not has_displayed(modal_target))
+                    check_erp_dialog(step)
+                    if not tester:
+                        stage(f'Tipo de bonificação {option} confirmado no Protheus.')
                     step='conferir Natureza 2 - Remessa'
                     stage(step)
                     nature=wait.until(lambda _:payot_combo('Natureza'))
@@ -1639,6 +1731,8 @@ class SeleniumExecutor:
                         choose_payot_combo(wait,'Natureza','2 - Remessa')
                     wait.until(selected('Natureza','2 - Remessa'))
                 step='conferir Natureza e Tipo Pedido'
+                if has_displayed(modal_target):
+                    raise OrderDataError('O tipo da remessa Payot ainda está aguardando confirmação no Protheus.')
                 wait.until(selected('Natureza','2 - Remessa'))
                 wait.until(selected('Tipo Pedido',expected))
             except TimeoutException as exc:

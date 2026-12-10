@@ -37,6 +37,15 @@ def is_tester(item):
 
 
 PAYOT_TESTER_RATIO = 6
+DEFAULT_PAYOT_BONUS_TYPE = 'B2'
+
+
+def payot_bonus_type(value):
+    if value is None or value == '':
+        return DEFAULT_PAYOT_BONUS_TYPE
+    if not isinstance(value, str) or not re.fullmatch(r'B(?:[1-9]|10)', value):
+        raise ValueError('Selecione um tipo de bonificação válido.')
+    return value
 
 
 def payot_tester_code(code):

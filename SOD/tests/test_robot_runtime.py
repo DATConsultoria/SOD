@@ -521,7 +521,7 @@ class RobotRuntimeTests(unittest.TestCase):
             runner = CloudRunner(queue,path,report=lambda _:None)
             runner.block_reason = 'Localizando Pedidos de Venda.'
             self.assertTrue(runner.renew())
-            self.assertEqual(queue.agent[0]['versao_fila'],6)
+            self.assertEqual(queue.agent[0]['versao_fila'],7)
             self.assertFalse(queue.agent[0]['ready'])
             self.assertFalse(runner.allow_submit())
             self.assertEqual(path.read_text(),config)

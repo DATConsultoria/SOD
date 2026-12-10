@@ -377,7 +377,7 @@ input[data-cnpj] { letter-spacing: .025em; }
 .field.full { grid-column: 1 / -1; }
 .field label, .field > span { color: var(--label); font-size: 12px; font-weight: 610; }
 .field small { color: var(--muted); font-size: 11px; }
-.field input:not([type="checkbox"]), .field select, .field textarea {
+.field input:not([type="checkbox"], [type="radio"]), .field select, .field textarea {
   width: 100%;
   min-width: 0;
   max-inline-size: 100%;
@@ -442,6 +442,8 @@ input[data-cnpj] { letter-spacing: .025em; }
 .check-option, .radio-option { display: flex; align-items: center; gap: 7px; border: 1px solid var(--line); background: var(--control); border-radius: 8px; padding: 8px 9px; cursor: pointer; }
 .radio-option { align-items: flex-start; min-width: 0; flex: 1 1 150px; }
 .radio-option input { margin-top: 3px; }
+.modality-options .radio-option { align-items: center; flex: 0 1 auto; }
+.modality-options .radio-option input { margin-top: 0; }
 .radio-option small { display: block; color: var(--muted); font-size: 11px; }
 .check-option:has(:checked), .radio-option:has(:checked) { border-color: var(--accent-border); background: var(--accent-soft); }
 .radio-option:has(:disabled) { cursor: not-allowed; }

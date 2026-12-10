@@ -251,6 +251,21 @@ class SeleniumContractTests(unittest.TestCase):
             self.assertEqual(receipt(None),'012345')
         self.assertEqual(search.call_count,2)
 
+    def test_missing_sales_columns_names_the_failed_check_before_any_save(self):
+        self.profile['modalities']['bonus']={'payot_remittance':True}
+        self.path.write_text(json.dumps(self.profile))
+        order={**self.order,'supplier':'PAYOT','modality':'bonus','bonus_type':'B2'}
+        messages=[]
+        save=Mock()
+        self.driver.elements['save'].click=save
+        with patch('nexo.executor.protheus_save',return_value=True), \
+                self.assertRaisesRegex(ProfileError,'colunas Número e Cliente'):
+            SeleniumExecutor(self.path,self.root/'evidence',lambda _:self.driver).run(
+                order,lambda message,**_:messages.append(message))
+        self.assertTrue(any('Conferindo a lista de Pedidos de Venda' in message for message in messages))
+        self.assertEqual(self.driver.elements['product-1'].value,'')
+        save.assert_not_called()
+
     def test_pilot_blocks_legacy_profile_before_opening_browser_for_save(self):
         launch=Mock(return_value=self.driver)
         executor=SeleniumExecutor(self.path,self.root/'evidence',launch,require_protheus_receipt=True)

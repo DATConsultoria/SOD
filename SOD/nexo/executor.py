@@ -244,7 +244,8 @@ def protheus_login_steps(steps):
 
 ORDER_DIALOG = 'wa-dialog[data-advpl="tdialog"][opened][title="Pedidos de Venda - INCLUIR"]'
 PROTHEUS_SUBMIT = ORDER_DIALOG + ' >>> wa-button[caption="Salvar"]'
-PROTHEUS_ORDER_NUMBER = ('deep_css', ORDER_DIALOG + ' >>> wa-text-input[name="M->C5_NUM"] >>> input')
+PROTHEUS_ORDER_NUMBER = ('deep_css', ORDER_DIALOG + ' >>> wa-text-input:is([name="M->C5_NUM" i],'
+                        '[name="SC5->C5_NUM" i],[name="C5_NUM" i]) >>> input')
 PROTHEUS_SAVE_REJECTION = re.compile(
     r'\b(?:PEDIDO(?: DE VENDA)?(?: (?:N(?:UMERO)?[.°º]?\s*)?(?P<number>\d{3,12}))? '
     r'NAO (?:FOI|SERA|PODE SER) (?:GRAVADO|SALVO|INCLUIDO)|'
@@ -255,7 +256,19 @@ PROTHEUS_SAVE_REJECTION = re.compile(
 PROTHEUS_PRODUCTS = ORDER_DIALOG + ' >>> wa-tgetdados[data-advpl="msbrgetdbase"] >>> '
 PAYOT_REMITTANCE_MODES = ('tester','bonus')
 SALES_LIST = 'wa-tab-page[data-advpl="tworkspace"][caption^="Pedidos de Venda"]'
-SALES_GRID = SALES_LIST + ' >>> wa-tgrid#COMP6013[data-advpl="tgrid"]'
+SALES_GRID = SALES_LIST + ' >>> wa-tgrid[data-advpl="tgrid"]'
+SALES_GRID_COLUMNS = r"""
+    const columns = grid => {
+        const headers = [...(grid.shadowRoot?.querySelectorAll('thead th') || [])];
+        const label = header => header.textContent.normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+            .toUpperCase().replace(/[^A-Z0-9]/g,'');
+        const locate = names => headers.filter(header => names.includes(label(header)));
+        const numbers = locate(['NUMERO','NUMPEDIDO','NUMEROPEDIDO','NUMERODOPEDIDO','NPEDIDO','NOPEDIDO']);
+        const clients = locate(['CLIENTE','CODCLIENTE','CODIGOCLIENTE','CODIGODOCLIENTE']);
+        if (numbers.length!==1 || clients.length!==1) return null;
+        return [numbers[0].cellIndex,clients[0].cellIndex];
+    };
+"""
 
 
 def protheus_save(profile):
@@ -677,6 +690,7 @@ class SeleniumExecutor:
         login_started = False
         submission=False
         protecting=False
+        native_receipt=False
         resolved_customer={}
         def expand(value,ctx):
             def repl(match):
@@ -2621,21 +2635,26 @@ class SeleniumExecutor:
                     raise ProfileError(failure) from cause
                 stage(f'Falha antes do login. Tentando abrir o ERP novamente ({attempt+1}/{attempts}).')
                 time.sleep(3*attempt)
+        def sales_grid(_):
+            candidates=elements(('deep_css',SALES_GRID))
+            if not candidates:
+                return False
+            return driver.execute_script(SALES_GRID_COLUMNS + """
+                const grids=arguments[0].filter(grid => grid.getClientRects().length &&
+                    getComputedStyle(grid).visibility==='visible' && columns(grid));
+                return grids.length===1 ? grids[0] : null;
+            """,candidates)
+
         def sales_grid_rows(*, searched_number=''):
-            target=('deep_css',SALES_GRID)
-            grid=visible(target)(driver)
+            grid=sales_grid(driver)
             if not grid:
                 return None
-            return driver.execute_script(r"""
+            return driver.execute_script(SALES_GRID_COLUMNS + """
                 const grid=arguments[0];
-                const root=grid.shadowRoot;
-                const title=id=>root?.querySelector('thead th[id="'+id+'"]')?.textContent.trim()
-                    .normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase();
-                if (title(0)!=='NUMERO' || title(1)!=='CLIENTE') return null;
-                const body=root.querySelector('tbody');
-                if (!body) return null;
+                const indexes=columns(grid), body=grid.shadowRoot?.querySelector('tbody');
+                if (!indexes || !body) return null;
                 const visibleRows=[...body.rows].filter(row => row.getClientRects().length);
-                const cells=row=>[0,1].map(col=>row.cells[col]?.textContent.trim() || '');
+                const cells=row=>indexes.map(col=>row.cells[col]?.textContent.trim() || '');
                 if (arguments[1]) {
                     const search=window.__sodSaleSearch;
                     if (!search?.started || grid.getAttribute('aria-busy')==='true'
@@ -2680,8 +2699,8 @@ class SeleniumExecutor:
                        (field.get_property('value') or '').strip() == number)
             search=('deep_css',SALES_LIST+' >>> wa-button#COMP6033 >>> button')
             search_button=wait.until(visible(search,True))
-            grid=wait.until(visible(('deep_css',SALES_GRID)))
-            observer_ready=driver.execute_script("""
+            grid=wait.until(sales_grid)
+            observer_ready=driver.execute_script(SALES_GRID_COLUMNS + """
                 const previous=window.__sodSaleSearch;
                 previous?.observer.disconnect();
                 if (previous) previous.button.removeEventListener('click',previous.begin,true);
@@ -2699,9 +2718,10 @@ class SeleniumExecutor:
                 };
                 search.begin=() => {
                     const current=arguments[0].shadowRoot?.querySelector('tbody');
-                    if (!current) return;
+                    const indexes=columns(arguments[0]);
+                    if (!current || !indexes) return;
                     search.previousMatches=new Set([...current.rows]
-                        .filter(row => row.cells[0]?.textContent.trim()===number));
+                        .filter(row => row.cells[indexes[0]]?.textContent.trim()===number));
                     search.started=true;
                     search.watch(current);
                 };
@@ -2713,11 +2733,19 @@ class SeleniumExecutor:
                 raise TimeoutException('A lista do Protheus não está pronta para uma nova pesquisa.')
             search_button.click()
 
-        def protheus_receipt(wait, previous_rows):
-            number=(wait.until(rendered_order_control(PROTHEUS_ORDER_NUMBER)).get_property('value') or '').strip()
+        def protheus_receipt(wait, previous_rows, find_number):
+            def draft_number(d):
+                field=find_number(d)
+                number=(field.get_property('value') or '').strip() if field else ''
+                return number if re.fullmatch(r'[0-9]{3,12}',number) else False
+
+            try:
+                number=wait.until(draft_number)
+            except TimeoutException as exc:
+                raise OrderDataError('O número do pedido não ficou disponível na ficha do Protheus antes de Salvar.') from exc
             client=resolved_customer.get('client_code','').strip()
-            if not re.fullmatch(r'[0-9]{3,12}',number) or not client:
-                raise ProfileError('A ficha não mostrou um número de pedido e um cliente para confirmar a gravação.')
+            if not client or not resolved_customer.get('client_shop','').strip():
+                raise OrderDataError('O cliente e a loja precisam estar identificados antes de Salvar no Protheus.')
             if any(existing_number == number for existing_number, _ in previous_rows):
                 raise OrderDataError(f'O número {number} já aparece na lista do Protheus. Revise o pedido antes de gravar.')
 
@@ -2757,8 +2785,13 @@ class SeleniumExecutor:
                 return
             native_receipt=not stop_before_save and protheus_save(profile)
             if native_receipt:
-                previous_rows,=WebDriverWait(driver,int(profile.get('timeout',30))).until(
-                    lambda _: (rows,) if (rows := sales_grid_rows()) is not None else False)
+                stage('Conferindo a lista de Pedidos de Venda para verificar a gravação no Protheus')
+                try:
+                    previous_rows,=WebDriverWait(driver,int(profile.get('timeout',30)),
+                                                  ignored_exceptions=(StaleElementReferenceException,)).until(
+                        lambda _: (rows,) if (rows := sales_grid_rows()) is not None else False)
+                except TimeoutException as exc:
+                    raise ProfileError('A lista de Pedidos de Venda do Protheus não mostrou as colunas Número e Cliente.') from exc
             protecting=True
             protect_submission()
             stage('Preenchendo cliente e cabeçalho')
@@ -2965,10 +2998,24 @@ class SeleniumExecutor:
                 pause_order()
             wait=WebDriverWait(driver,int(profile.get('timeout',30)),ignored_exceptions=(StaleElementReferenceException,))
             submit_target=locate(profile['submit'],context)
-            save_button=wait.until(visible(submit_target,True))
+            find_save=visible(submit_target,True)
             if native_receipt:
-                expected_number,receipt_reader=protheus_receipt(wait,previous_rows)
+                if not in_erp_document():
+                    raise ProfileError('Salvar só pode ser acionado no endereço do Protheus configurado.')
+                stage('Conferindo número, cliente e loja da ficha antes de Salvar')
+                find_draft=visible(('deep_css',ORDER_DIALOG))
+                find_number=rendered_order_control(PROTHEUS_ORDER_NUMBER)
+                expected_number,receipt_reader=protheus_receipt(wait,previous_rows,find_number)
+                draft=find_draft(driver)
+                if not draft:
+                    raise OrderDataError('A ficha do pedido fechou antes de Salvar.')
+                lookup=next(step['lookup'] for step in profile['prepare_steps'] if step.get('action')=='lookup_customer')
+                draft_customer=[
+                    (rendered_order_control(('deep_css',lookup[key])),resolved_customer[key].strip())
+                    for key in ('client_code','client_shop')
+                ]
             else:
+                save_button=wait.until(find_save)
                 success_target=locate(profile['success'],context)
                 if has_displayed(success_target):
                     raise ProfileError('O sinal de sucesso já estava visível antes de salvar. Configure uma confirmação específica do novo envio.')
@@ -2985,19 +3032,6 @@ class SeleniumExecutor:
                     match=re.search(confirmation.get('pattern',r'\S+'),text)
                     return (match.group(1) if match.lastindex else match.group(0)) if match else False
 
-            if native_receipt and not in_erp_document():
-                raise ProfileError('Salvar só pode ser acionado no endereço do Protheus configurado.')
-            find_save=visible(submit_target,True)
-            if native_receipt:
-                find_draft=visible(('deep_css',ORDER_DIALOG))
-                draft=wait.until(find_draft)
-                find_number=rendered_order_control(PROTHEUS_ORDER_NUMBER)
-                lookup=next(step['lookup'] for step in profile['prepare_steps'] if step.get('action')=='lookup_customer')
-                draft_customer=[
-                    (rendered_order_control(('deep_css',lookup[key])),resolved_customer[key])
-                    for key in ('client_code','client_shop')
-                ]
-
             def same_draft_save(_):
                 if native_receipt:
                     if not in_erp_document() or find_draft(driver)!=draft:
@@ -3010,6 +3044,13 @@ class SeleniumExecutor:
                         return False
                     return find_save(driver)
                 return save_button if find_save(driver)==save_button and not has_displayed(success_target) else False
+
+            if native_receipt:
+                try:
+                    save_button=wait.until(same_draft_save)
+                except TimeoutException as exc:
+                    check_erp_dialog('conferir a ficha antes de Salvar')
+                    raise OrderDataError('Confira o número, o cliente e a loja da ficha. O botão Salvar não ficou disponível para este pedido.') from exc
 
             error=profile.get('error') or {}
             error_target=locate(error,context) if error.get('selector') else None
@@ -3136,8 +3177,12 @@ class SeleniumExecutor:
                 detail = str(exc) if isinstance(exc, ProfileError) else type(exc).__name__
                 raise BrowserUnavailable(detail) from exc
             if isinstance(exc,(ProfileError,ExecutionUncertain)): raise
+            if native_receipt and isinstance(exc,(InvalidSessionIdException,NoSuchWindowException)):
+                raise ProfileError('A janela do Protheus foi desconectada antes de Salvar.') from exc
             if not protecting:
                 raise RuntimeError('Falha ao abrir ou autenticar no ERP. Confira o endereço e as etapas de acesso no Piloto.') from exc
+            if native_receipt and isinstance(exc,WebDriverException):
+                raise ProfileError(f'O navegador interrompeu a ficha antes de Salvar ({type(exc).__name__}).') from exc
             raise RuntimeError('Falha no navegador antes de salvar. Confira o perfil e a evidência local.') from exc
         finally:
             if owns_driver and driver:

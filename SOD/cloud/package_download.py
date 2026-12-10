@@ -23,7 +23,7 @@ SOURCE_FILES = (
     'cloud/access.css', 'cloud/api.mjs', 'cloud/build.mjs', 'cloud/business.mjs', 'cloud/entry.mjs',
     'cloud/firestore.indexes.json', 'cloud/firestore.rules', 'cloud/package.json', 'cloud/package_download.py',
     'cloud/pnpm-lock.yaml', 'cloud/pnpm-workspace.yaml', 'cloud/prepare-supabase-copy.mjs',
-    'cloud/spreadsheet.mjs', 'cloud/documento.mjs', 'cloud/empresas.mjs', 'cloud/leitura-automatica.mjs', 'cloud/organizacao.mjs', 'cloud/supabase-store.mjs',
+    'cloud/solicitacoes.mjs', 'cloud/spreadsheet.mjs', 'cloud/documento.mjs', 'cloud/empresas.mjs', 'cloud/leitura-automatica.mjs', 'cloud/organizacao.mjs', 'cloud/supabase-store.mjs',
     'cloud/pdf-converter.mjs', 'cloud/pdf-spreadsheet.mjs', 'cloud/transformar.mjs', 'cloud/payot-catalog.mjs',
     'cloud/brbrand.mjs',
     'config/GUIA-SELENIUM.md', 'config/leitura-colunas.json',
@@ -37,7 +37,7 @@ SOURCE_FILES = (
     'supabase/migrations/20261127000100_cadastro_simples_de_clientes.sql',
     'supabase/migrations/20261201000100_identificacao_cliente_br_brand.sql', 'supabase/import-firestore.sql',
     'tests/test_selenium_contract.py', 'tests/test_robot_runtime.py', 'tests/test_workflow.py', 'tests/test_import_detection.py', 'tests/test_lote.py', 'tests/test_ordem_fila.py',
-    'cloud/tests/importacao.test.mjs', 'cloud/tests/empresas.test.mjs', 'cloud/tests/leitura-automatica.test.mjs',
+    'cloud/tests/firestore-acl.test.mjs', 'cloud/tests/importacao.test.mjs', 'cloud/tests/empresas.test.mjs', 'cloud/tests/leitura-automatica.test.mjs',
     'cloud/tests/brbrand.test.mjs', 'cloud/tests/lote.test.mjs', 'cloud/tests/pdf.test.mjs', 'tests/test_brbrand.py', 'tests/test_empresas.py', 'tests/test_leitura_automatica.py', 'web/app.js', 'web/index.html', 'web/transformar.js', 'web/pdf.worker.min.mjs',
     'web/administration.css', 'web/responsive.css', 'web/styles.css',
 )

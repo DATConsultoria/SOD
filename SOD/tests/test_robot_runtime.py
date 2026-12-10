@@ -72,7 +72,7 @@ class FirestorePilotAccessTests(unittest.TestCase):
 
 
 class RobotRuntimeTests(unittest.TestCase):
-    def test_definitively_unsaved_order_fails_and_releases_the_next_order(self):
+    def test_rejected_save_keeps_review_and_releases_the_next_order(self):
         queue=Queue()
         runner=CloudRunner(queue,Path('missing.json'),report=lambda _:None)
         runner.renew()
@@ -91,8 +91,12 @@ class RobotRuntimeTests(unittest.TestCase):
             runner.execute(first)
             runner.execute(second)
         statuses=[(key[0],data['status']) for group,key,data in queue.writes if group=='orders']
-        self.assertEqual(statuses,[('a','running'),('a','running'),('a','failed'),
+        self.assertEqual(statuses,[('a','running'),('a','running'),('a','review'),
                                   ('b','running'),('b','running'),('b','confirmed')])
+        rejected=next(data for group,key,data in queue.writes
+                      if group=='orders' and key==first[0]['id'] and data['status']=='review')
+        self.assertTrue(rejected['submission_started'])
+        self.assertIn('Gravação recusada',rejected['stage'])
 
     def test_item_error_releases_all_windows_and_keeps_the_next_order_available(self):
         queue = Queue()
@@ -369,8 +373,11 @@ class RobotRuntimeTests(unittest.TestCase):
 
         def run(order, stage, *, stop_before_save, unattended):
             self.assertFalse(stop_before_save)
-            stage('Gravando pedido no ERP', submission=True)
-            return '001234' if order['id'] == first[0]['id'] else '001235'
+            reference = '001234' if order['id'] == first[0]['id'] else '001235'
+            omitted = [{'position':2,'code':'777','reason':'rejected'}] if reference=='001234' else []
+            stage('Gravando pedido no ERP', submission=True,
+                  draft={'reference':reference,'item_count':1,'units':6,'omitted':omitted})
+            return reference
 
         with patch.object(queue, 'patch', side_effect=fail_once), patch.object(runner, 'check_order'), \
              patch('robo_firebase.load_profile', return_value={'allow_submit': True}), \
@@ -388,6 +395,11 @@ class RobotRuntimeTests(unittest.TestCase):
             ('a' * 64, 'confirmed', True, '001234'), ('b' * 64, 'running', False, None),
             ('b' * 64, 'running', True, None), ('b' * 64, 'confirmed', True, '001235')
         ])
+        partial=next(data for group,key,data in queue.writes
+                     if group=='orders' and key==first[0]['id'] and data['status']=='confirmed')
+        self.assertIn('1 de 2 itens gravados',partial['stage'])
+        draft=next(event['erp_draft'] for event in partial['events'] if 'erp_draft' in event)
+        self.assertEqual(draft['omitted'],[{'position':2,'code':'777','reason':'rejected'}])
 
     def test_technical_failure_recovers_without_claiming_another_order_while_unavailable(self):
         queue = Queue()

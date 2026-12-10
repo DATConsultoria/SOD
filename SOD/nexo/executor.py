@@ -27,7 +27,8 @@ class ExecutionUncertain(Exception):
 
 
 class SubmissionPaused(Exception):
-    def __init__(self, driver, evidence, *, item_count=1, customer=None, skipped=(), payot_skipped=(), reason=''):
+    def __init__(self, driver, evidence, *, item_count=1, customer=None, skipped=(), payot_skipped=(), reason='',
+                 draft=None):
         super().__init__(reason or 'Preenchimento concluído. Parado antes de Salvar.')
         self.driver = driver
         self.evidence = evidence
@@ -36,6 +37,7 @@ class SubmissionPaused(Exception):
         self.skipped = tuple(skipped)
         self.payot_skipped = tuple(payot_skipped)
         self.reason = reason
+        self.draft = draft
 
 
 class ProfileError(ValueError):
@@ -65,10 +67,17 @@ class ErpProductDialogError(ErpOrderDialogError):
 class ErpSaveRejected(OrderDataError):
     """O Protheus informou que a gravação não ocorreu."""
 
+    def __init__(self, message, *, warning_closed=False):
+        super().__init__(message)
+        self.warning_closed = warning_closed
+
 
 class ItemProcessingError(OrderDataError):
-    """A preparação do item parou sem uma recusa reconhecida do produto."""
-    pass
+    """Falha de edição ou validação localizada na linha do produto."""
+
+
+class ProductEditorUnavailable(ItemProcessingError):
+    """O código ainda não foi digitado e sua célula não abriu para edição."""
 
 
 class NotPayotTester(OrderDataError):
@@ -100,32 +109,51 @@ def capture_order_evidence(driver, path):
     return driver.save_screenshot(str(path))
 
 
-def protheus_receipt_reader(number, client, read_rows, search_sale):
+def protheus_receipt_reader(number, client, read_rows, search_sale, read_search_rows):
     from selenium.common.exceptions import ElementClickInterceptedException, StaleElementReferenceException, TimeoutException
 
     search_count=0
+    searched=False
     next_search_at=0
 
     def read_receipt(_):
-        nonlocal search_count,next_search_at
-        rows=read_rows()
-        if rows is None:
+        nonlocal search_count,next_search_at,searched
+        rows=read_search_rows() if searched else read_rows()
+        if searched and rows is not None:
+            matches=[code for order_number,code in rows if order_number==number]
+            if matches==[client]:
+                return number
+            if matches:
+                raise ExecutionUncertain('O número encontrado no ERP está associado a outro cadastro ou aparece duplicado.')
+        if rows is None and (not searched or read_rows() is None):
             return False
-        matches=[code for order_number,code in rows if order_number==number]
-        if matches==[client]:
-            return number
-        if matches:
-            raise ExecutionUncertain('O número encontrado no ERP está associado a outro cadastro ou aparece duplicado.')
         if search_count<3 and time.monotonic()>=next_search_at:
             search_count+=1
+            searched=False
             try:
                 search_sale(number)
             except (TimeoutException,ElementClickInterceptedException,StaleElementReferenceException):
                 pass
+            else:
+                searched=True
             next_search_at=time.monotonic()+6
         return False
 
     return read_receipt
+
+
+def read_protheus_rejection(wait, rejection, read_receipt, find_same_draft):
+    """Retorna o número localizado ou autoriza outra tentativa na ficha rejeitada."""
+    def resolve(driver):
+        reference=read_receipt(driver)
+        if reference:
+            return (reference,)
+        if rejection.warning_closed and find_same_draft(driver):
+            return (None,)
+        return False
+
+    reference,=wait.until(resolve)
+    return reference
 
 
 def with_invoice_quantity(steps):
@@ -146,6 +174,25 @@ def with_invoice_quantity(steps):
              'label':'preencher e conferir a Qtde Ped/NF'},
         ])
     return expanded
+
+
+def protheus_order_items(order):
+    """Agrupa códigos repetidos de uma bonificação Payot na ordem da primeira ocorrência."""
+    items = list(enumerate(order['items'], 1))
+    if order.get('supplier') != 'PAYOT' or order.get('modality') != 'bonus':
+        return items
+
+    by_code = {}
+    for position, source in items:
+        code = source['target_code'].strip().upper()
+        if code not in by_code:
+            by_code[code] = (position, {**source})
+        else:
+            _, product = by_code[code]
+            product['qty'] += source['qty']
+            if product['qty'] > 1000000:
+                raise OrderDataError(f'A quantidade somada do código {code} excede o limite de 1.000.000.')
+    return list(by_code.values())
 
 
 LOGIN_FIELDS = {
@@ -197,10 +244,12 @@ def protheus_login_steps(steps):
 
 ORDER_DIALOG = 'wa-dialog[data-advpl="tdialog"][opened][title="Pedidos de Venda - INCLUIR"]'
 PROTHEUS_SUBMIT = ORDER_DIALOG + ' >>> wa-button[caption="Salvar"]'
+PROTHEUS_ORDER_NUMBER = ('deep_css', ORDER_DIALOG + ' >>> wa-text-input[name="M->C5_NUM"] >>> input')
 PROTHEUS_SAVE_REJECTION = re.compile(
     r'\b(?:PEDIDO(?: DE VENDA)?(?: (?:N(?:UMERO)?[.°º]?\s*)?(?P<number>\d{3,12}))? '
     r'NAO (?:FOI|SERA|PODE SER) (?:GRAVADO|SALVO|INCLUIDO)|'
-    r'NAO FOI POSSIVEL (?:GRAVAR|SALVAR|INCLUIR) (?:O )?PEDIDO|'
+    r'NAO FOI POSSIVEL (?:GRAVAR|SALVAR|INCLUIR) (?:O )?PEDIDO(?: DE VENDA)?'
+    r'(?: (?:N(?:UMERO)?[.°º]?\s*)?(?P<following>\d{3,12}))?|'
     r'GRAVACAO (?:DO PEDIDO )?(?:FOI CANCELADA|NAO (?:FOI )?CONCLUIDA))\b'
 )
 PROTHEUS_PRODUCTS = ORDER_DIALOG + ' >>> wa-tgetdados[data-advpl="msbrgetdbase"] >>> '
@@ -236,7 +285,8 @@ def supports_payot_remittance(profile, modality):
                     and str(step.get('selector','')).startswith(PROTHEUS_PRODUCTS) for step in item_steps))
 
 
-def profile_health(path, *, stop_before_save=False, credentials=None, access_only=False):
+def profile_health(path, *, stop_before_save=False, credentials=None, access_only=False,
+                   require_protheus_receipt=False):
     profile=load_profile(path)
     issues=[]
     if not access_only and profile.get('enabled') is not True: issues.append('Perfil Selenium desabilitado.')
@@ -247,7 +297,9 @@ def profile_health(path, *, stop_before_save=False, credentials=None, access_onl
         if not profile.get('prepare_steps'): issues.append('Etapas do cabeçalho não configuradas.')
         if not profile.get('item_steps'): issues.append('Etapas dos produtos não configuradas.')
     native_receipt = protheus_save(profile)
-    required_submit_fields = ['submit'] if native_receipt else ['submit','success','confirmation']
+    if require_protheus_receipt and not stop_before_save and not access_only and not native_receipt:
+        issues.append('Importe um perfil atualizado do Protheus com consulta do pedido gravado ou desative a gravação automática para preparar a ficha.')
+    required_submit_fields = ['submit'] if native_receipt or require_protheus_receipt else ['submit','success','confirmation']
     for key in ([] if stop_before_save else required_submit_fields):
         value=profile.get(key,{})
         if not isinstance(value,dict) or not value.get('selector'):
@@ -486,13 +538,15 @@ def validate_web_address(driver):
 
 
 class SeleniumExecutor:
-    def __init__(self, profile_path, evidence_dir, driver_factory=None, credentials=None, *, window=1):
+    def __init__(self, profile_path, evidence_dir, driver_factory=None, credentials=None, *, window=1,
+                 require_protheus_receipt=False):
         self.profile_path=Path(profile_path)
         self.evidence_dir=Path(evidence_dir)
         self.evidence_dir.mkdir(parents=True,exist_ok=True)
         self.driver_factory=driver_factory
         self.credentials=credentials or {}
         self.window = window
+        self.require_protheus_receipt = require_protheus_receipt
         self.last_working_browser = None
 
     def check_access(self, stage, *, unattended=False):
@@ -566,7 +620,7 @@ class SeleniumExecutor:
              keep_session=False,authenticated=False,selected_browser=None):
         access_only=order is None
         health=profile_health(self.profile_path, stop_before_save=stop_before_save, credentials=self.credentials,
-                              access_only=access_only)
+                              access_only=access_only, require_protheus_receipt=self.require_protheus_receipt)
         if not health['ready']: raise ProfileError(' '.join(health['issues']))
         profile=load_profile(self.profile_path)
         profile={**profile, 'headless':unattended}
@@ -577,6 +631,8 @@ class SeleniumExecutor:
         payot_remittance=False
         bonus_type=None
         modality_settings={}
+        items=[]
+        consolidated=0
         if order is not None:
             modality=order['modality']
             modalities=profile.get('modalities',{})
@@ -594,6 +650,8 @@ class SeleniumExecutor:
                 raise OrderDataError('A modalidade deste pedido não está configurada no perfil do Piloto.')
             elif modality_settings.get('payot_remittance') is True:
                 raise OrderDataError('Use o perfil de remessa correspondente à representação deste pedido.')
+            items=protheus_order_items(order)
+            consolidated=len(order['items'])-len(items)
         from selenium.webdriver.common.action_chains import ActionChains
         from selenium.webdriver.common.by import By
         from selenium.webdriver.common.keys import Keys
@@ -788,6 +846,9 @@ class SeleniumExecutor:
 
         dialog_selector='[role="alertdialog"], [aria-modal="true"], dialog[open], wa-dialog[opened], wa-dialog[open]'
         news_notice=re.compile(r'^(?:NOVIDADES (?:DO PRODUTO|DA ROTINA)|TOTVS NEWS)\b')
+        product_validation=re.compile(
+            r'\b(?:SB1|C6_(?:PRODUTO|QTDVEN|XFATURA|PRCVEN|TES)|PRODUTO INVALIDO|CODIGO DO PRODUTO|'
+            r'PRODUTO JA EXISTENTE|QUANTIDADE (?:DO PRODUTO|INVALIDA))\b')
 
         def dialog_title(dialog):
             return normalize_note(dialog.get_attribute('title') or dialog.get_attribute('aria-label') or
@@ -1062,20 +1123,24 @@ class SeleniumExecutor:
                     record_blocked=bool(locked_record.search(detail))
                     invalid_delivery=protecting and 'DATA DA ENTREGA TEM QUE SER MAIOR OU IGUAL A EMISSAO' in detail
                     save_rejected=after_save and PROTHEUS_SAVE_REJECTION.search(detail)
-                    if save_rejected and order_number and save_rejected['number'] not in (None,order_number):
+                    if (save_rejected and order_number
+                            and (save_rejected['number'] or save_rejected['following']) not in (None,order_number)):
                         save_rejected=False
                     rejection=help_code.search(text)
-                    if not protecting and re.search(r'RESOLUCAO\s+MINIMA.*1024\s*[X×]\s*768.*100\s*%.*DPI', detail):
-                        if close_warning(dialog):
+                    resolution_notice=re.search(r'RESOLUCAO\s+MINIMA.*1024\s*[X×]\s*768.*100\s*%.*DPI', detail)
+                    if resolution_notice and not after_save:
+                        if close_warning(dialog) and (not protecting or has_displayed(('deep_css',ORDER_DIALOG))):
                             stage('Aviso de resolução do Protheus fechado. Continuando a preparação.')
-                            return
-                        raise ProfileError('Não foi possível fechar o aviso de resolução do Protheus.')
+                            continue
+                        error=OrderDataError if protecting else ProfileError
+                        raise error('O aviso de resolução do Protheus bloqueou a tela atual.')
                     informational=news_notice.match(detail)
                     known_warning=bool(informational or record_blocked or invalid_delivery or save_rejected or rejection
                         or dialog.get_attribute('role')=='alertdialog'
                         or re.match(r'^(?:AVISOS?|ALERTA|ATENCAO|ADVERTENCIA|ERROS?|MENSAGEM|VALIDACAO|RESOLUCAO|TAMANHO DA TELA)\b',title)
                         or re.search(r'\b(?:HELP|PROBLEMA)\s*:',captions,re.I)
-                        or re.match(r'^(?:HELP|PROBLEMA)\s*:',detail))
+                        or re.match(r'^(?:HELP|PROBLEMA)\s*:',detail)
+                        or item and product_validation.search(detail))
                     # Registre a mensagem ainda aberta: depois de fechar a janela,
                     # a captura da ficha não mostra a causa da interrupção.
                     if known_warning and not informational and protecting and order is not None:
@@ -1087,7 +1152,7 @@ class SeleniumExecutor:
                             PROTHEUS_SAVE_REJECTION if save_rejected else help_code if rejection else None)
                     allow_acknowledge=bool(known_warning and not informational and
                                            (marker or invalid_delivery or re.search(r'\b(?:ERRO|HELP|PROBLEMA)\s*:',detail)
-                                            or re.match(r'^ERROS?\b',title)))
+                                            or re.match(r'^ERROS?\b',title) or item and product_validation.search(detail)))
                     closed=close_warning(dialog,marker,allow_acknowledge=allow_acknowledge,
                                          require_explicit_close=not known_warning)
                     if closed is None:
@@ -1110,10 +1175,10 @@ class SeleniumExecutor:
                     else:
                         detail=f'O Protheus exibiu um aviso ou erro. {detail[:400]}'.strip()
                     if save_rejected:
-                        raise ErpSaveRejected(f'{detail} {close_status}')
+                        raise ErpSaveRejected(f'{detail} {close_status}',warning_closed=closed)
                     message=f'{detail} Etapa: {label}. {close_status}'
                     if item and (rejection or record_blocked and not re.search(r'\bSA[12]\b',text)
-                                 or re.search(r'\b(?:SB1|C6_PRODUTO|PRODUTO INVALIDO|CODIGO DO PRODUTO)\b',text)):
+                                 or product_validation.search(detail)):
                         raise ErpProductDialogError(message,warning_closed=closed)
                     raise error(message)
                 except StaleElementReferenceException:
@@ -1256,7 +1321,8 @@ class SeleniumExecutor:
                     raise
                 label=step.get('label') or 'conferir o valor informado'
                 position=f' no item {ctx["row_index"]}' if 'row_index' in ctx else ''
-                raise OrderDataError(f'O Protheus não confirmou o valor deste pedido{position}. Etapa: {label}.') from exc
+                error = ItemProcessingError if 'row_index' in ctx else OrderDataError
+                raise error(f'O Protheus não confirmou o valor deste pedido{position}. Etapa: {label}.') from exc
 
         def reveal_order_control(element):
             driver.execute_script(
@@ -1630,7 +1696,7 @@ class SeleniumExecutor:
                 dialog=chooser(driver)
                 if not dialog:
                     return False
-                return driver.execute_script(r"""
+                result=driver.execute_script(r"""
                     const dialog = arguments[0];
                     const dialogSelector = 'wa-dialog, dialog, [role="dialog"], [role="alertdialog"]';
                     const componentSelector = 'wa-button, wa-tbutton, [data-advpl="tbutton"]:not(button,input)';
@@ -1666,9 +1732,34 @@ class SeleniumExecutor:
                         }
                         return node;
                     }
-                    const candidates = new Set(buttons.filter(node => owner(node) === dialog && shown(node) &&
+                    const isConfirmation = node =>
                         [node.getAttribute('caption'), node.getAttribute('aria-label'), node.title, node.value, node.textContent]
-                            .some(value => ['confirma','confirmar'].includes(normalize(value)))).map(control));
+                            .some(value => ['confirma','confirmar'].includes(normalize(value)));
+                    const points = new Map();
+                    for (const root of roots) {
+                        for (const node of root.querySelectorAll('*')) {
+                            if (owner(node)!==dialog || !shown(node) || !isConfirmation(node)) continue;
+                            const rect=node.getBoundingClientRect();
+                            const x=Math.floor((rect.left+rect.right)/2), y=Math.floor((rect.top+rect.bottom)/2);
+                            let hit=document.elementFromPoint(x,y);
+                            while(hit?.shadowRoot) {
+                                const child=hit.shadowRoot.elementFromPoint(x,y);
+                                if(!child || child===hit) break;
+                                hit=child;
+                            }
+                            if (!hit || owner(hit)!==dialog) continue;
+                            for(let current=hit;current && current!==dialog;current=parent(current)) {
+                                if (isConfirmation(current) && shown(current)) {
+                                    points.set(control(current),[x,y]);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (points.size===1) return [...points.values()][0];
+                    if (points.size>1) return false;
+                    const candidates = new Set(buttons.filter(node => owner(node) === dialog && shown(node) &&
+                        isConfirmation(node)).map(control));
                     if (candidates.size !== 1) return false;
                     const [button] = candidates;
                     if (!button.isConnected || button.matches(':disabled,[disabled],[aria-disabled="true"]')) return false;
@@ -1679,6 +1770,12 @@ class SeleniumExecutor:
                     }
                     return true;
                 """,dialog)
+                if isinstance(result,list):
+                    pointer=ActionChains(driver,duration=80)
+                    pointer.w3c_actions.pointer_action.move_to_location(*result)
+                    pointer.click().perform()
+                    return True
+                return result
 
             wait.until(activate)
 
@@ -2262,7 +2359,7 @@ class SeleniumExecutor:
                 except TimeoutException as exc:
                     if protecting:
                         check_erp_dialog(step.get('label','preparar o pedido'),item=item)
-                    raise OrderDataError(f'O Protheus não mostrou a linha {ctx["row_index"]} na grade de produtos.') from exc
+                    raise ItemProcessingError(f'O Protheus não mostrou a linha {ctx["row_index"]} na grade de produtos.') from exc
             elif action=='lookup_customer' or (protecting and target[0]=='deep_css' and action=='fill' and
                     (step.get('typing')=='pointer' or step.get('value')=='{{delivery_date_digits}}')):
                 element=wait.until(rendered_order_control(target))
@@ -2346,6 +2443,7 @@ class SeleniumExecutor:
                 edit_wait=WebDriverWait(driver,12,poll_frequency=0.18,ignored_exceptions=(StaleElementReferenceException,))
                 activation_wait=WebDriverWait(driver,5,poll_frequency=0.18,ignored_exceptions=(StaleElementReferenceException,))
                 replacing=ctx.get('_replace_rejected') and step.get('value')=='{{target_code}}'
+                product_editor=step.get('value')=='{{target_code}}' and step.get('selector','').startswith(PROTHEUS_PRODUCTS)
                 attempts=3 if replacing else 2
                 for attempt in range(attempts):
                     previous=active_control()
@@ -2377,23 +2475,22 @@ class SeleniumExecutor:
                         active=active_control()
                         if attempt+1==attempts or (not replacing and active is not None and active!=previous
                                                    and active.tag_name in ('input','textarea')):
-                            raise OrderDataError(f'O Protheus não abriu a célula para edição no item {ctx["row_index"]}. Etapa: {label}.') from exc
-                        # O código pode estar visível enquanto o ERP ainda não habilitou a quantidade.
-                        element=edit_wait.until(cell_reader)
+                            error = ProductEditorUnavailable if product_editor else ItemProcessingError
+                            raise error(f'O Protheus não abriu a célula para edição no item {ctx["row_index"]}. Etapa: {label}.') from exc
                 if replacing and protecting:
                     check_erp_dialog(label,item=item)
                 if focused_editor(previous,element)!=editor:
-                    raise OrderDataError(f'O Protheus mudou o foco durante a digitação do item {ctx["row_index"]}. Etapa: {label}.')
+                    raise ItemProcessingError(f'O Protheus mudou o foco durante a digitação do item {ctx["row_index"]}. Etapa: {label}.')
+                if step.get('value')=='{{target_code}}':
+                    ctx['_product_entered']=True
                 keyboard=ActionChains(driver)
                 for character in value:
                     keyboard.send_keys(character).pause(0.05)
                 keyboard.perform()
                 if focused_editor(previous,element)!=editor:
-                    raise OrderDataError(f'O Protheus fechou o editor antes de confirmar o item {ctx["row_index"]}. Etapa: {label}.')
+                    raise ItemProcessingError(f'O Protheus fechou o editor antes de confirmar o item {ctx["row_index"]}. Etapa: {label}.')
                 if step.get('value')=='{{target_code}}' and (editor.get_property('value') or '').strip().upper()!=value.upper():
-                    raise OrderDataError(f'O código digitado no item {ctx["row_index"]} divergiu da planilha. Etapa: {label}.')
-                if step.get('value')=='{{target_code}}':
-                    ctx['_product_entered']=True
+                    raise ItemProcessingError(f'O código digitado no item {ctx["row_index"]} divergiu da planilha. Etapa: {label}.')
                 ActionChains(driver).send_keys(Keys.ENTER).perform()
                 check=cell_reader
                 def cell_committed(driver):
@@ -2452,6 +2549,8 @@ class SeleniumExecutor:
                 except TimeoutException as exc:
                     if protecting:
                         check_erp_dialog(step.get('label','preparar o pedido'),item='row_index' in ctx)
+                    if protecting and 'row_index' in ctx and step.get('action')=='fill_cell':
+                        raise ItemProcessingError(f'Tempo excedido na grade. Etapa: {step.get("label","preencher o produto")}.') from exc
                     if step.get('label'):
                         diagnostic=''
                         if step.get('action')=='click' and step.get('text'):
@@ -2466,10 +2565,19 @@ class SeleniumExecutor:
                 except UnexpectedAlertPresentException as exc:
                     error=OrderDataError if protecting else ProfileError
                     detail=dismiss_native_alert(exc)
+                    if (protecting and 'row_index' in ctx and product_validation.search(normalize_note(detail))
+                            and not detail.endswith('Não foi possível fechar o alerta do navegador.')):
+                        raise ErpProductDialogError(detail,warning_closed=True) from exc
                     raise error(f'Alerta na etapa “{step.get("label","acesso ao ERP")}”. {detail}') from exc
+                except (InvalidSessionIdException,NoSuchWindowException):
+                    raise
                 except WebDriverException as exc:
                     if protecting:
                         check_erp_dialog(step.get('label','preparar o pedido'),item='row_index' in ctx)
+                    if (protecting and 'row_index' in ctx and step.get('action')=='fill_cell'
+                            and isinstance(exc,(ElementClickInterceptedException,ElementNotInteractableException,
+                                                NoSuchElementException,StaleElementReferenceException))):
+                        raise ItemProcessingError(f'A célula ficou indisponível. Etapa: {step.get("label","preencher o produto")}.') from exc
                     if protecting and isinstance(exc,ElementClickInterceptedException):
                         raise OrderDataError(f'Uma janela bloqueou o preenchimento. Etapa: {step.get("label","preparar o pedido")}.') from exc
                     if step.get('label'):
@@ -2513,19 +2621,35 @@ class SeleniumExecutor:
                     raise ProfileError(failure) from cause
                 stage(f'Falha antes do login. Tentando abrir o ERP novamente ({attempt+1}/{attempts}).')
                 time.sleep(3*attempt)
-        def sales_grid_rows():
+        def sales_grid_rows(*, searched_number=''):
             target=('deep_css',SALES_GRID)
             grid=visible(target)(driver)
             if not grid:
                 return None
             return driver.execute_script(r"""
-                const root=arguments[0].shadowRoot;
+                const grid=arguments[0];
+                const root=grid.shadowRoot;
                 const title=id=>root?.querySelector('thead th[id="'+id+'"]')?.textContent.trim()
                     .normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase();
                 if (title(0)!=='NUMERO' || title(1)!=='CLIENTE') return null;
-                return [...root.querySelectorAll('tbody tr')].map(row =>
-                    [0,1].map(col=>row.cells[col]?.textContent.trim() || ''));
-            """,grid)
+                const body=root.querySelector('tbody');
+                if (!body) return null;
+                const visibleRows=[...body.rows].filter(row => row.getClientRects().length);
+                const cells=row=>[0,1].map(col=>row.cells[col]?.textContent.trim() || '');
+                if (arguments[1]) {
+                    const search=window.__sodSaleSearch;
+                    if (!search?.started || grid.getAttribute('aria-busy')==='true'
+                        || body.closest('[aria-busy="true"]')) return null;
+                    if (search.body!==body) {
+                        search.watch(body);
+                        search.changedAt=performance.now();
+                    }
+                    if (search.changedAt===null || performance.now()-search.changedAt<450) return null;
+                    if (visibleRows.some(row => cells(row)[0]===arguments[1]
+                            && search.previousMatches.has(row))) return null;
+                }
+                return visibleRows.map(cells);
+            """,grid,searched_number)
 
         def search_saved_sale(number):
             wait=WebDriverWait(driver,12,ignored_exceptions=(StaleElementReferenceException,))
@@ -2555,23 +2679,55 @@ class SeleniumExecutor:
             wait.until(lambda _: (field:=number_field(driver)) and
                        (field.get_property('value') or '').strip() == number)
             search=('deep_css',SALES_LIST+' >>> wa-button#COMP6033 >>> button')
-            wait.until(visible(search,True)).click()
+            search_button=wait.until(visible(search,True))
+            grid=wait.until(visible(('deep_css',SALES_GRID)))
+            observer_ready=driver.execute_script("""
+                const previous=window.__sodSaleSearch;
+                previous?.observer.disconnect();
+                if (previous) previous.button.removeEventListener('click',previous.begin,true);
+                const body=arguments[0].shadowRoot?.querySelector('tbody');
+                if (!body) return false;
+                const button=arguments[1], number=arguments[2];
+                const search={
+                    body:null, button, changedAt:null, started:false, previousMatches:new Set(),
+                    observer:new MutationObserver(() => {search.changedAt=performance.now();}),
+                    watch(body) {
+                        this.observer.disconnect();
+                        this.body=body;
+                        this.observer.observe(body,{childList:true,subtree:true,characterData:true});
+                    }
+                };
+                search.begin=() => {
+                    const current=arguments[0].shadowRoot?.querySelector('tbody');
+                    if (!current) return;
+                    search.previousMatches=new Set([...current.rows]
+                        .filter(row => row.cells[0]?.textContent.trim()===number));
+                    search.started=true;
+                    search.watch(current);
+                };
+                button.addEventListener('click',search.begin,{once:true,capture:true});
+                window.__sodSaleSearch=search;
+                return true;
+            """,grid,search_button,number)
+            if not observer_ready:
+                raise TimeoutException('A lista do Protheus não está pronta para uma nova pesquisa.')
+            search_button.click()
 
         def protheus_receipt(wait, previous_rows):
-            control=('deep_css',ORDER_DIALOG+' >>> wa-text-input[name="M->C5_NUM"] >>> input')
-            number=(wait.until(rendered_order_control(control)).get_property('value') or '').strip()
+            number=(wait.until(rendered_order_control(PROTHEUS_ORDER_NUMBER)).get_property('value') or '').strip()
             client=resolved_customer.get('client_code','').strip()
             if not re.fullmatch(r'[0-9]{3,12}',number) or not client:
                 raise ProfileError('A ficha não mostrou um número de pedido e um cliente para confirmar a gravação.')
             if any(existing_number == number for existing_number, _ in previous_rows):
                 raise OrderDataError(f'O número {number} já aparece na lista do Protheus. Revise o pedido antes de gravar.')
 
-            def eligible_rows():
+            def eligible_rows(*, searched_number=''):
                 if not in_erp_document() or has_displayed(('deep_css',ORDER_DIALOG)):
                     return None
-                return sales_grid_rows()
+                return sales_grid_rows(searched_number=searched_number)
 
-            return number,control,protheus_receipt_reader(number,client,eligible_rows,search_saved_sale)
+            return number,protheus_receipt_reader(
+                number,client,eligible_rows,search_saved_sale,lambda: eligible_rows(searched_number=number))
 
         try:
             if not authenticated:
@@ -2611,13 +2767,59 @@ class SeleniumExecutor:
                 configure_payot_remittance(confirm=True)
             # Perfis antigos podiam limitar a conferência ao primeiro item. Uma
             # ficha de pedido deve percorrer todos os itens também nesse modo.
-            items=order['items']
+            if consolidated:
+                stage(f'{len(order["items"])} linhas da planilha agrupadas em {len(items)} produtos para o Protheus.')
             item_steps=with_invoice_quantity(profile['item_steps'])
             product_step=next((step for step in item_steps if step.get('action')=='fill_cell'
                                and step.get('value')=='{{target_code}}'),None)
+            native_grid=bool(product_step and product_step.get('selector','').startswith(PROTHEUS_PRODUCTS))
             row_index=1
-            skipped,excluded_payot=[],[]
+            skipped,excluded_payot,omitted=[],[],[]
+            confirmed=[]
             last_rejected_context=None
+
+            def dismiss_row_editor(ctx):
+                for step in item_steps:
+                    if step.get('action')!='fill_cell':
+                        continue
+                    cell=grid_cell_reader(step,ctx,locate(step,ctx))(driver)
+                    if cell and focused_editor(None,cell):
+                        ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+                        return
+
+            def write_item(ctx):
+                for attempt in range(3):
+                    try:
+                        execute(item_steps,ctx)
+                        check_erp_dialog('conferir a linha preenchida',item=True)
+                        return
+                    except ErpProductDialogError as warning:
+                        if ctx['_product_entered'] or not warning.warning_closed:
+                            raise
+                        # O aviso ainda pertence ao código anterior, antes de confirmar o próximo.
+                        if attempt==2:
+                            raise ItemProcessingError(str(warning)) from warning
+
+            def reopen_draft(*, next_item):
+                if not in_erp_document() or not has_displayed(('deep_css',ORDER_DIALOG)):
+                    raise OrderDataError('A ficha de venda do Protheus ficou indisponível durante a recuperação.')
+                stage('Reabrindo a ficha para recuperar a grade sem gravar o pedido.')
+                cancel={'action':'click','by':'deep_css','selector':ORDER_DIALOG+' >>> wa-button[caption="Cancelar"]',
+                        'label':'cancelar a ficha sem gravar'}
+                execute([cancel],context)
+                WebDriverWait(driver,8).until(lambda _: not has_displayed(('deep_css',ORDER_DIALOG))
+                                             and has_displayed(('deep_css',SALES_LIST)))
+                execute(profile['prepare_steps'],context)
+                if payot_remittance:
+                    configure_payot_remittance(confirm=True)
+                for position,saved in enumerate(confirmed,1):
+                    write_item({**saved,'_replace_rejected':False,'_product_entered':True,
+                                'has_next_item':position<len(confirmed) or next_item})
+
+            def draft_details(reference=''):
+                return {'reference':reference,'item_count':len(confirmed),
+                        **({'consolidated_count':consolidated} if consolidated else {}),
+                        'units':sum(int(item['qty']) for item in confirmed),'omitted':omitted}
 
             def pause_order():
                 evidence=self.evidence_dir/f"{order['id']}-antes-de-salvar-{int(time.time())}.png"
@@ -2626,11 +2828,21 @@ class SeleniumExecutor:
                         evidence=None
                 except Exception:
                     evidence=None
+                reference=''
+                if protheus_save(profile):
+                    try:
+                        field=rendered_order_control(PROTHEUS_ORDER_NUMBER)(driver)
+                        number=(field.get_property('value') or '').strip() if field else ''
+                        if re.fullmatch(r'[0-9]{3,12}',number):
+                            reference=number
+                    except WebDriverException:
+                        pass
                 stage('Preenchimento concluído. Parado antes de Salvar.')
                 raise SubmissionPaused(driver,evidence,item_count=row_index-1,skipped=skipped,payot_skipped=excluded_payot,
-                                       customer={key:value[:300] for key,value in resolved_customer.items()})
+                                       customer={key:value[:300] for key,value in resolved_customer.items()},
+                                       draft=draft_details(reference))
 
-            for index,item in enumerate(items,1):
+            for index,(source_position,item) in enumerate(items,1):
                 if last_rejected_context:
                     stage(f'Tentando produto {index} de {len(items)} na mesma linha {row_index}.')
                 else:
@@ -2639,26 +2851,45 @@ class SeleniumExecutor:
                 item_context={**context,**contexto_item(item),**item,'row_index':row_index,
                               'zero_index':row_index-1,'has_next_item':index<len(items),
                               '_replace_rejected':bool(last_rejected_context),'_payot_candidate':candidate,
-                              '_product_entered':not (product_step and last_rejected_context)}
+                              '_product_entered':not product_step}
                 item_label=f'Produto {index} de {len(items)} (código {item["target_code"]})'
                 try:
-                    for recovery in range(3):
+                    if native_grid and last_rejected_context:
                         try:
-                            execute(item_steps,item_context)
-                            check_erp_dialog('conferir a linha preenchida',item=True)
-                            break
-                        except ErpProductDialogError as warning:
+                            dismiss_row_editor(item_context)
+                            write_item(item_context)
+                        except ItemProcessingError:
                             if item_context['_product_entered']:
                                 raise
-                            # Um aviso que reaparece durante a limpeza pertence ao código anterior.
-                            if not warning.warning_closed or recovery==2:
-                                raise ErpOrderDialogError(str(warning)) from warning
-                except (NotPayotTester,ErpProductDialogError) as exc:
+                            # Não descarte o novo produto quando foi a linha anterior que bloqueou a edição.
+                            try:
+                                reopen_draft(next_item=True)
+                            except (NotPayotTester,ErpProductDialogError,ItemProcessingError) as exc:
+                                raise OrderDataError(f'Não foi possível recuperar a grade: {exc}') from exc
+                            item_context.update(_replace_rejected=False,_product_entered=True)
+                            write_item(item_context)
+                    else:
+                        try:
+                            write_item(item_context)
+                        except ProductEditorUnavailable:
+                            if not payot_remittance or item_context['_product_entered']:
+                                raise
+                            stage(f'{item_label}. Tentando novamente abrir a mesma célula.')
+                            dismiss_row_editor(item_context)
+                            write_item(item_context)
+                except (NotPayotTester,ErpProductDialogError,ItemProcessingError) as exc:
+                    if payot_remittance and isinstance(exc,ProductEditorUnavailable):
+                        raise OrderDataError(f'{item_label}. {exc} A ficha foi interrompida antes de Salvar.') from exc
                     if isinstance(exc,ErpProductDialogError) and not exc.warning_closed:
                         raise ErpOrderDialogError(f'{item_label}: {exc}') from exc
-                    rejected=excluded_payot if candidate or isinstance(exc,NotPayotTester) else skipped
+                    rejected=(excluded_payot if isinstance(exc,NotPayotTester)
+                              or candidate and isinstance(exc,ErpProductDialogError) else skipped)
                     rejected.append(item['target_code'])
-                    stage(f'{item_label}. {exc} Seguindo para o próximo produto na mesma ficha.')
+                    omitted.append({'position':source_position,'code':item['target_code'],
+                                    'reason':'tester' if rejected is excluded_payot else 'rejected'})
+                    continuation=('Seguindo para o próximo produto na mesma ficha.' if index<len(items)
+                                  else 'Conferindo a última linha antes de encerrar o preenchimento.')
+                    stage(f'{item_label}. {exc} {continuation}')
                     last_rejected_context=item_context
                     continue
                 except ErpOrderDialogError as exc:
@@ -2674,17 +2905,21 @@ class SeleniumExecutor:
                         except ErpOrderDialogError as warning:
                             raise ErpOrderDialogError(f'{item_label}: {warning}') from warning
                     raise ItemProcessingError(f'{item_label}: {exc}') from exc
+                confirmed.append(item_context)
                 row_index+=1
                 last_rejected_context=None
             if excluded_payot:
                 stage(f'{len(excluded_payot)} código(s) de provador descartado(s) na consulta ao Protheus.')
             if skipped:
-                stage(f'{len(skipped)} produto(s) recusado(s) pelo Protheus: {", ".join(skipped[:8])}.')
+                stage(f'{len(skipped)} produto(s) pulado(s) durante o preenchimento no Protheus: {", ".join(skipped[:8])}.')
             if row_index==1:
                 raise OrderDataError('Nenhum produto pôde ser preenchido no Protheus.')
             if last_rejected_context:
                 if product_step:
                     read=grid_cell_reader(product_step,last_rejected_context,locate(product_step,last_rejected_context))
+                    quantity_readers=[grid_cell_reader(step,last_rejected_context,locate(step,last_rejected_context))
+                                      for step in item_steps if native_grid and step.get('action')=='fill_cell'
+                                      and step.get('value')=='{{qty}}']
                     previous_row=None
                     grid_editor=None
                     if row_index>1 and 'wa-tgetdados' in product_step.get('selector',''):
@@ -2698,7 +2933,10 @@ class SeleniumExecutor:
                             return False
                         cell=read(driver)
                         if cell:
-                            return not cell.text.strip() and not focused_editor(None,cell)
+                            return (not cell.text.strip() and not focused_editor(None,cell)
+                                    and all((quantity:=reader(driver)) and (not quantity.text.strip()
+                                            or assert_text('0',quantity.text.strip(),'integer_br'))
+                                            for reader in quantity_readers))
                         # Escape também pode remover a linha vazia da grade.
                         # Confirme que a ficha continua disponível com a linha anterior.
                         if previous_row is None or not previous_row(driver):
@@ -2707,15 +2945,15 @@ class SeleniumExecutor:
                         return active is None or active.tag_name not in ('input','textarea')
 
                     try:
-                        cell=read(driver)
-                        if cell and focused_editor(None,cell):
-                            ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+                        dismiss_row_editor(last_rejected_context)
                         WebDriverWait(driver,4).until(rejected_tail_cleared)
                     except (InvalidSessionIdException,NoSuchWindowException):
                         raise
                     except WebDriverException:
-                        check_erp_dialog('limpar a última linha de provador')
-                        raise ItemProcessingError('O Protheus manteve a última linha de provador inválida.')
+                        check_erp_dialog('limpar a última linha de produto')
+                        if not native_grid:
+                            raise ItemProcessingError('O Protheus manteve a última linha de produto inválida.')
+                        reopen_draft(next_item=False)
                 else:
                     raise OrderDataError('A última linha recusada não pôde ser conferida.')
             stage('Conferindo a ficha antes de Salvar' if stop_before_save else 'Conferindo campos antes do envio')
@@ -2729,7 +2967,7 @@ class SeleniumExecutor:
             submit_target=locate(profile['submit'],context)
             save_button=wait.until(visible(submit_target,True))
             if native_receipt:
-                expected_number,number_control,receipt_reader=protheus_receipt(wait,previous_rows)
+                expected_number,receipt_reader=protheus_receipt(wait,previous_rows)
             else:
                 success_target=locate(profile['success'],context)
                 if has_displayed(success_target):
@@ -2753,7 +2991,12 @@ class SeleniumExecutor:
             if native_receipt:
                 find_draft=visible(('deep_css',ORDER_DIALOG))
                 draft=wait.until(find_draft)
-                find_number=rendered_order_control(number_control)
+                find_number=rendered_order_control(PROTHEUS_ORDER_NUMBER)
+                lookup=next(step['lookup'] for step in profile['prepare_steps'] if step.get('action')=='lookup_customer')
+                draft_customer=[
+                    (rendered_order_control(('deep_css',lookup[key])),resolved_customer[key])
+                    for key in ('client_code','client_shop')
+                ]
 
             def same_draft_save(_):
                 if native_receipt:
@@ -2762,24 +3005,61 @@ class SeleniumExecutor:
                     current=find_number(driver)
                     if not current or (current.get_property('value') or '').strip()!=expected_number:
                         return False
+                    if not all((field:=read(driver)) and (field.get_property('value') or '').strip()==value
+                               for read,value in draft_customer):
+                        return False
                     return find_save(driver)
                 return save_button if find_save(driver)==save_button and not has_displayed(success_target) else False
 
             error=profile.get('error') or {}
             error_target=locate(error,context) if error.get('selector') else None
             receipt_wait=WebDriverWait(driver,max(45,int(profile.get('timeout',30)))) if native_receipt else wait
-            for attempt in range(1,4):
+            retry_reason=''
+            last_warning=''
+            max_attempts=3
+
+            def confirmed(d):
+                nonlocal last_warning
+                try:
+                    check_erp_dialog('confirmar a gravação',after_save=True,
+                                     order_number=expected_number if native_receipt else None)
+                except ErpOrderDialogError as exc:
+                    if not native_receipt:
+                        reference=receipt_reader(d)
+                        if reference:
+                            return reference
+                        raise ExecutionUncertain(f'{exc} Envio sem confirmação no Protheus.') from exc
+                    last_warning=str(exc)
+                reference=receipt_reader(d)
+                if not reference and error_target and has_displayed(error_target):
+                    last_warning='O ERP mostrou um erro ao salvar.'
+                    if not native_receipt:
+                        raise ExecutionUncertain(f'{last_warning} Envio sem confirmação no Protheus.')
+                return reference
+
+            for attempt in range(1,max_attempts+1):
                 if attempt>1:
                     try:
                         check_erp_dialog('conferir a ficha antes da nova tentativa')
                         save_button=wait.until(same_draft_save)
-                    except ErpOrderDialogError as exc:
-                        raise ErpSaveRejected(str(exc)) from exc
-                    except TimeoutException as exc:
-                        raise ErpSaveRejected('O pedido não foi gravado. A ficha original ficou indisponível para tentar Salvar novamente.') from exc
+                    except (ErpOrderDialogError,TimeoutException) as exc:
+                        if native_receipt:
+                            reference=receipt_reader(driver)
+                            if reference:
+                                return str(reference)
+                            raise ExecutionUncertain(
+                                f'A ficha do pedido {expected_number} mudou antes da nova tentativa. Confira a gravação no ERP.'
+                            ) from exc
+                        raise ErpSaveRejected('A ficha original ficou indisponível para tentar Salvar novamente.') from exc
                 stage('Gravando pedido no ERP' if attempt==1 else
-                      f'Retentativa {attempt} de 3. O clique anterior não chegou ao botão Salvar.',submission=True)
+                      f'Tentativa {attempt} de {max_attempts}. {retry_reason}',submission=True,
+                      **({'draft':draft_details(expected_number)} if native_receipt else {}))
                 submission=True
+                last_warning=''
+                if native_receipt:
+                    save_button=same_draft_save(driver)
+                    if not save_button:
+                        raise ExecutionUncertain(f'A ficha do pedido {expected_number} mudou antes do clique em Salvar.')
                 try:
                     driver.execute_script("""
                         window.__fluxoSaveDispatched = false;
@@ -2795,8 +3075,9 @@ class SeleniumExecutor:
                     # confirma que o botão nunca o recebeu.
                     intercepted=driver.execute_script("return window.__fluxoSaveBlocked === true && window.__fluxoSaveDispatched === false")
                     if intercepted:
-                        if attempt==3:
+                        if attempt==max_attempts:
                             raise ErpSaveRejected('O botão Salvar não recebeu o clique após três tentativas.')
+                        retry_reason='O clique anterior não chegou ao botão Salvar.'
                         time.sleep(0.4)
                         continue
                 except WebDriverException:
@@ -2809,25 +3090,28 @@ class SeleniumExecutor:
                     except WebDriverException:
                         pass
 
-                def confirmed(d):
-                    try:
-                        check_erp_dialog('confirmar a gravação',after_save=True,
-                                         order_number=expected_number if native_receipt else None)
-                    except ErpOrderDialogError as exc:
-                        reference=receipt_reader(d)
-                        if reference:
-                            return reference
-                        raise ExecutionUncertain(f'{exc} Envio sem confirmação no Protheus.') from exc
-                    reference=receipt_reader(d)
-                    if not reference and error_target and has_displayed(error_target):
-                        raise ExecutionUncertain('O ERP mostrou um erro ao salvar. Envio sem confirmação no Protheus.')
-                    return reference
-
                 try:
                     return str(receipt_wait.until(confirmed))
+                except ErpSaveRejected as rejected:
+                    if not native_receipt:
+                        raise
+                    try:
+                        reference=read_protheus_rejection(receipt_wait,rejected,receipt_reader,same_draft_save)
+                    except TimeoutException as exc:
+                        raise ExecutionUncertain(
+                            f'{rejected} Pedido {expected_number} sem confirmação. A ficha original não está disponível para repetir Salvar.'
+                        ) from exc
+                    if reference:
+                        return str(reference)
+                    if attempt==max_attempts:
+                        raise ErpSaveRejected(f'{rejected} Gravação recusada após {max_attempts} tentativas.') from rejected
+                    retry_reason=f'O Protheus informou que o pedido {expected_number} não foi gravado.'
                 except TimeoutException as exc:
                     if native_receipt:
-                        raise ExecutionUncertain(f'Gravação do pedido {expected_number} sem confirmação na lista do Protheus.') from exc
+                        detail=f' {last_warning}' if last_warning else ''
+                        raise ExecutionUncertain(
+                            f'Gravação do pedido {expected_number} sem confirmação na lista do Protheus.{detail}'
+                        ) from exc
                     raise
         except SubmissionPaused:
             owns_driver=False
@@ -2895,7 +3179,8 @@ class Worker:
                 raise ValueError('Modo de execução desconhecido.')
         except SubmissionPaused as paused:
             self.held_driver=paused.driver
-            self.store.finish(id_,'review',paused.reason or 'Preenchimento concluído. Aguardando conferência antes de Salvar.')
+            self.store.finish(id_,'review',paused.reason or 'Preenchimento concluído. Aguardando conferência antes de Salvar.',
+                              draft=paused.draft)
         except ExecutionUncertain as exc:
             self.store.finish(id_,'review',str(exc))
         except OrderDataError as exc:

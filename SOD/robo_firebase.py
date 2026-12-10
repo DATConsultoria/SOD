@@ -33,7 +33,7 @@ DESKTOP_OUTPUT_LOCK = threading.Lock()
 
 def pilot_health(path, *, credentials=None):
     return profile_health(path, stop_before_save=load_profile(path).get('allow_submit') is not True,
-                          credentials=credentials)
+                          credentials=credentials, require_protheus_receipt=True)
 
 
 def queue_config():
@@ -108,10 +108,8 @@ class CloudRunner:
 
     def executor(self):
         if self.selenium is None:
-            if self.coordinator is None:
-                self.selenium = SeleniumExecutor(self.profile, self.evidence_dir, credentials=self.credentials)
-            else:
-                self.selenium = SeleniumExecutor(self.profile, self.evidence_dir, credentials=self.credentials, window=self.window)
+            self.selenium = SeleniumExecutor(self.profile, self.evidence_dir, credentials=self.credentials,
+                                             window=self.window, require_protheus_receipt=True)
         return self.selenium
 
     def renew(self):
@@ -202,10 +200,13 @@ class CloudRunner:
         self.queue_changed.set()
         self.on_resumed()
 
-    def save(self, previous, message, level='info', **changes):
+    def save(self, previous, message, level='info', *, draft=None, **changes):
         order = previous[0]
         when = timestamp()
-        events = [{'message': message, 'level': level, 'created_at': when}, *order.get('events', [])]
+        event = {'message': message, 'level': level, 'created_at': when}
+        if draft is not None:
+            event['erp_draft'] = {**draft, 'attempt':order.get('attempts', 0)}
+        events = [event, *order.get('events', [])]
         data = {**order, **changes, 'updated_at': when, 'events': events[:25]}
         return self.queue.patch('orders', order['id'], data, previous)
 
@@ -433,8 +434,10 @@ class CloudRunner:
         self.order_attempted.set()
         last_product_update = None
 
-        def stage(message, submission=False):
-            nonlocal record, last_product_update
+        draft_details = None
+
+        def stage(message, submission=False, *, draft=None):
+            nonlocal record, last_product_update, draft_details
             self.require_active()
             if submission and not self.allow_submit():
                 raise RuntimeError('A gravação automática está desativada para este pedido.')
@@ -444,13 +447,16 @@ class CloudRunner:
                     self.report(message)
                     return
                 last_product_update = now
-            record = self.save(record, message, stage=message,
+            record = self.save(record, message, stage=message, draft=draft,
                                submission_started=record[0].get('submission_started', False) or submission)
+            if draft is not None:
+                draft_details = draft
             self.report(message)
 
         status, reference = 'failed', ''
         can_continue = False
         customer = {}
+        paused_draft = None
         stop_before_save = True
         try:
             profile = load_profile(self.profile)
@@ -475,16 +481,22 @@ class CloudRunner:
             if stop_before_save:
                 raise RuntimeError('O executor encerrou sem confirmar a pausa antes de Salvar.')
             if (not record[0].get('submission_started') or not isinstance(reference, str)
-                    or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,39}', reference)):
+                    or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,39}', reference)
+                    or (draft_details and reference != draft_details['reference'])):
                 raise ExecutionUncertain('O Protheus não confirmou o número do pedido.')
             status, message = 'confirmed', f'Pedido gravado no ERP sob o número {reference}.'
+            if draft_details and draft_details['omitted']:
+                count = draft_details['item_count']
+                total = count + len(draft_details['omitted'])
+                message = f'Envio parcial sob o número {reference}. {count} de {total} itens gravados.'
         except SubmissionPaused as paused:
             self.held_driver = paused.driver
             customer = paused.customer
+            paused_draft = paused.draft
             status = 'review'
             items_prepared = '1 item preenchido' if paused.item_count == 1 else f'{paused.item_count} itens preenchidos'
             if paused.skipped:
-                items_prepared += f'. Produtos recusados pelo Protheus: {len(paused.skipped)} ({", ".join(paused.skipped[:4])})'
+                items_prepared += f'. Produtos pulados: {len(paused.skipped)} ({", ".join(paused.skipped[:4])})'
             if paused.payot_skipped:
                 items_prepared += f'. Provadores descartados: {len(paused.payot_skipped)} ({", ".join(paused.payot_skipped[:4])})'
             message = f'{items_prepared}. {paused.reason or "Aguardando conferência antes de Salvar."}'
@@ -503,7 +515,7 @@ class CloudRunner:
                     return
                 can_continue = True
         except ErpSaveRejected as exc:
-            status, message = 'failed', f'{exc} A fila seguirá para o próximo pedido.'
+            status, message = 'review', f'Gravação recusada. {exc} A fila seguirá para o próximo pedido.'
         except ExecutionUncertain as exc:
             status, reference, message = 'review', '', str(exc) or 'Confira o resultado no ERP antes de qualquer nova tentativa.'
         except OrderDataError as exc:
@@ -530,7 +542,8 @@ class CloudRunner:
             self.queue_changed.set()
             self.finish_receipt()
             return
-        self.save(record, message, 'warning', status=status, external_ref=reference, stage=message, **customer)
+        self.save(record, message, 'warning', status=status, external_ref=reference, stage=message,
+                  draft=paused_draft, **customer)
         self.report(f"{order.get('number', 'Pedido')}: {message}")
         if self.held_driver is not None or (self.unattended and status == 'review' and can_continue):
             self.on_paused()

@@ -1,5 +1,6 @@
 """Contrato do executor com WebDriver simulado, sem acessar ERP externo."""
 import json
+import re
 import tempfile
 import time
 import unittest
@@ -9,10 +10,12 @@ from unittest.mock import Mock, patch
 
 from selenium.common.exceptions import (ElementClickInterceptedException, InsecureCertificateException, NoSuchWindowException,
                                        TimeoutException, UnexpectedAlertPresentException)
+from selenium.webdriver.common.keys import Keys
 
 from nexo.executor import (SeleniumExecutor, ErpSaveRejected, ExecutionUncertain, SubmissionPaused, OrderDataError, ProfileError,
-                           ORDER_DIALOG, PROTHEUS_SUBMIT, browser_data_dir, create_driver, profile_health,
-                           protheus_login_steps, protheus_receipt_reader, with_invoice_quantity)
+                           ORDER_DIALOG, PROTHEUS_PRODUCTS, PROTHEUS_SUBMIT, SALES_LIST, browser_data_dir, create_driver, profile_health,
+                           protheus_login_steps, protheus_order_items, protheus_receipt_reader,
+                           read_protheus_rejection, with_invoice_quantity)
 
 
 class Element:
@@ -214,7 +217,7 @@ class SeleniumContractTests(unittest.TestCase):
         self.assertEqual(len(closed),1)
 
     def test_protheus_repeats_the_number_lookup_until_the_correct_order_appears(self):
-        records=iter([None, [], [], [], [('012345','000001')]])
+        records=iter([None, [], [], []])
         searches=[]
         moment=iter([10,10,12,17,17])
 
@@ -223,15 +226,60 @@ class SeleniumContractTests(unittest.TestCase):
             if len(searches)==1:
                 raise TimeoutException()
 
-        receipt=protheus_receipt_reader('012345','000001',lambda:next(records),search)
+        receipt=protheus_receipt_reader('012345','000001',lambda:next(records),search,
+                                        lambda:[('012345','000001')])
         with patch('nexo.executor.time.monotonic',side_effect=moment):
             self.assertEqual([receipt(None) for _ in range(5)],[False,False,False,False,'012345'])
         self.assertEqual(searches,['012345','012345'])
 
     def test_protheus_requires_the_same_customer_for_a_receipt(self):
-        receipt=protheus_receipt_reader('012345','000001',lambda:[('012345','000002')],lambda _:None)
+        rows=lambda:[('012345','000002')]
+        receipt=protheus_receipt_reader('012345','000001',rows,lambda _:None,rows)
+        self.assertFalse(receipt(None))
         with self.assertRaisesRegex(ExecutionUncertain,'outro cadastro'):
             receipt(None)
+
+    def test_protheus_requires_a_lookup_even_when_the_number_is_already_visible(self):
+        search=Mock(side_effect=[TimeoutException(),None])
+        rows=lambda:[('012345','000001')]
+        fresh=Mock(side_effect=[None,rows()])
+        receipt=protheus_receipt_reader('012345','000001',rows,search,fresh)
+        with patch('nexo.executor.time.monotonic',side_effect=[0,0,6,6,7]):
+            self.assertFalse(receipt(None))
+            self.assertFalse(receipt(None))
+            self.assertFalse(receipt(None))
+            self.assertEqual(receipt(None),'012345')
+        self.assertEqual(search.call_count,2)
+
+    def test_pilot_blocks_legacy_profile_before_opening_browser_for_save(self):
+        launch=Mock(return_value=self.driver)
+        executor=SeleniumExecutor(self.path,self.root/'evidence',launch,require_protheus_receipt=True)
+        with self.assertRaisesRegex(ProfileError,'consulta do pedido gravado'):
+            executor.run(self.order,self.stage)
+        launch.assert_not_called()
+        with self.assertRaises(SubmissionPaused):
+            executor.run(self.order,self.stage,stop_before_save=True)
+        launch.assert_called_once()
+        self.assertFalse(self.driver.submitted)
+
+    def test_protheus_rejection_checks_the_receipt_before_allowing_another_save(self):
+        driver=object()
+        def wait_once(check):
+            result=check(driver)
+            if not result:
+                raise TimeoutException()
+            return result
+        wait=SimpleNamespace(until=wait_once)
+        rejection=ErpSaveRejected('O pedido não foi gravado.',warning_closed=True)
+        same_draft=Mock(return_value=True)
+        self.assertEqual(read_protheus_rejection(wait,rejection,lambda _: '012345',same_draft),'012345')
+        same_draft.assert_not_called()
+        self.assertIsNone(read_protheus_rejection(wait,rejection,lambda _: False,same_draft))
+        same_draft.assert_called_once_with(driver)
+        with self.assertRaises(TimeoutException):
+            read_protheus_rejection(wait,rejection,lambda _: False,lambda _: False)
+        with self.assertRaises(TimeoutException):
+            read_protheus_rejection(wait,ErpSaveRejected('Aviso aberto.'),lambda _: False,same_draft)
 
     def test_failed_intent_prevents_the_automatic_save_click(self):
         def unavailable(message, submission=False):
@@ -326,6 +374,8 @@ class SeleniumContractTests(unittest.TestCase):
                  'REGBLOQ','component-event',True),
                 ('Help: C6_PRODUTO Problema: Informe o código identificador do produto.', '',
                  'C6_PRODUTO','native',True),
+                ('Produto já Existente! O produto já foi informado anteriormente.', 'Erro',
+                 'PRODUTO JA EXISTENTE','native',True),
                 ('Validação comercial inesperada.', 'Erro',
                  'VALIDACAO COMERCIAL INESPERADA','native',False)]:
             with self.subTest(warning=warning):
@@ -526,6 +576,11 @@ class SeleniumContractTests(unittest.TestCase):
                     with self.assertRaises(SubmissionPaused) as paused:
                         executor.run(order,self.stage,stop_before_save=True)
                     self.assertEqual(paused.exception.skipped,('11111','22222'))
+                    self.assertEqual(paused.exception.draft['item_count'],2)
+                    self.assertEqual(paused.exception.draft['omitted'],[
+                        {'position':1,'code':'11111','reason':'rejected'},
+                        {'position':2,'code':'22222','reason':'rejected'}
+                    ])
                 self.assertFalse(warnings)
                 self.assertEqual(field.value,'33333')
                 self.assertEqual(driver.elements['product-2'].value,'44444')
@@ -578,6 +633,165 @@ class SeleniumContractTests(unittest.TestCase):
         self.assertTrue(first.closed)
         self.assertFalse(first.submitted)
 
+    def test_protheus_cell_timeout_skips_only_the_failed_spreadsheet_item(self):
+        product_path=PROTHEUS_PRODUCTS+'tbody tr[id="{{zero_index}}"] td[id="1"]'
+        product_step={'action':'fill_cell','by':'deep_css','selector':product_path,
+                      'value':'{{target_code}}','label':'preencher e conferir o código do produto'}
+        quantity_step={**product_step,'selector':product_path.replace('td[id="1"]','td[id="3"]'),
+                       'value':'{{qty}}','format':'integer_br','next_row':True}
+        self.profile['prepare_steps'].insert(0,{'action':'click','by':'id','selector':'include'})
+        self.profile['item_steps']=[product_step,quantity_step]
+        self.path.write_text(json.dumps(self.profile))
+        items=[{'target_code':str(771196+number),'qty':number} for number in range(1,25)]
+        order={**self.order,'items':items}
+
+        class FastWait:
+            def __init__(self,driver,*args,**kwargs):
+                self.driver=driver
+
+            def until(self,condition):
+                for _ in range(2):
+                    if result:=condition(self.driver):
+                        return result
+                raise TimeoutException()
+
+        for blocked_row,needs_reopen in ((6,False),(6,True),(24,True)):
+            with self.subTest(row=blocked_row,reopen=needs_reopen):
+                driver=Driver()
+                editor=Element(driver,'product-editor')
+                editor.get_property=lambda name:editor.value if name=='value' else None
+                sheet=Element(driver,'draft')
+                sales_list=Element(driver,'sales-list')
+                nf_header=SimpleNamespace(is_displayed=lambda:True,text='Qtde Ped/NF')
+                include=Element(driver,'include')
+                cancel=Element(driver,'cancel')
+                driver.elements['include']=include
+                values={}
+                row_count=0
+                openings=0
+                blocked_attempts=0
+                current=None
+                stages=[]
+
+                def open_draft():
+                    nonlocal row_count, openings
+                    row_count=1
+                    openings+=1
+
+                def cancel_draft():
+                    nonlocal row_count, current
+                    row_count=0
+                    current=None
+                    values.clear()
+
+                include.click=open_draft
+                cancel.click=cancel_draft
+
+                class Cell(Element):
+                    def __init__(self,row,column):
+                        super().__init__(driver,'cell')
+                        self.tag_name='td'
+                        self.row,self.column=row,column
+
+                    @property
+                    def text(self):
+                        return values.get((self.row,self.column),'')
+
+                    def get_attribute(self,key):
+                        return str(self.column) if key=='id' else None
+
+                cells={(row,column):Cell(row,column) for row in range(1,26) for column in (1,3,4)}
+
+                def scripts(script,*args):
+                    if script=='return self.origin':
+                        return 'http://127.0.0.1'
+                    if ".split('>>>')" in script:
+                        selector=args[0]
+                        if selector==ORDER_DIALOG:
+                            return [sheet] if row_count else []
+                        if selector==SALES_LIST:
+                            return [sales_list] if not row_count else []
+                        if 'caption="Cancelar"' in selector:
+                            return [cancel]
+                        if 'thead th' in selector:
+                            return [nf_header]
+                        if selector.startswith(PROTHEUS_PRODUCTS):
+                            column=int(re.search(r'td\[id="(\d+)"\]$',selector)[1])
+                            return [cells[row,column] for row in range(1,row_count+1)]
+                        return []
+                    if 'const [cells, item]' in script:
+                        return next((cell for cell in args[0] if cell.row==args[1]),None)
+                    if 'const cell=arguments[0], grid=' in script:
+                        return True
+                    if 'const target=arguments[1]' in script:
+                        return editor if current is args[1] and args[0] is not editor else None
+                    if 'let active=document.activeElement' in script:
+                        return editor if current else None
+                    if 'setSelectionRange' in script:
+                        editor.value=''
+                        return True
+                    return None
+
+                driver.execute_script=scripts
+
+                class GridKeys:
+                    def __init__(self,*args,**kwargs):
+                        pass
+
+                    def double_click(self,cell):
+                        nonlocal current,blocked_attempts
+                        if cell.row==blocked_row and cell.column==1 and openings==1:
+                            blocked_attempts+=1
+                            if blocked_row==len(items):
+                                values[cell.row,3]='12'
+                            if needs_reopen or blocked_attempts<=4:
+                                return self
+                        current=cell
+                        editor.value=cell.text
+                        return self
+
+                    def send_keys(self,key):
+                        nonlocal row_count,current
+                        if key==Keys.ENTER:
+                            values[current.row,current.column]=editor.value
+                            current=None
+                        elif key==Keys.ARROW_DOWN:
+                            row_count+=1
+                        elif key==Keys.ESCAPE:
+                            current=None
+                        elif key==Keys.BACKSPACE:
+                            editor.value=''
+                        else:
+                            editor.value+=key
+                        return self
+
+                    def pause(self,_):
+                        return self
+
+                    def perform(self):
+                        pass
+
+                with patch('selenium.webdriver.common.action_chains.ActionChains',GridKeys), \
+                     patch('selenium.webdriver.support.ui.WebDriverWait',FastWait):
+                    with self.assertRaises(SubmissionPaused) as result:
+                        SeleniumExecutor(self.path,self.root/'evidence',lambda _:driver).run(
+                            order,lambda message:stages.append(message),stop_before_save=True)
+                accepted=items[:blocked_row-1]+items[blocked_row:]
+                self.assertEqual(result.exception.skipped,(items[blocked_row-1]['target_code'],))
+                self.assertEqual(result.exception.item_count,23)
+                self.assertEqual(openings,2 if needs_reopen else 1)
+                if blocked_row<len(items):
+                    self.assertTrue(any('próximo produto na mesma ficha' in message for message in stages))
+                else:
+                    self.assertEqual(row_count,23)
+                    self.assertNotIn((24,3),values)
+                for row,item in enumerate(accepted,1):
+                    self.assertEqual(values[row,1],item['target_code'])
+                    self.assertEqual(values[row,3],str(item['qty']))
+                    self.assertEqual(values[row,4],str(item['qty']))
+                self.assertFalse(driver.submitted)
+                self.assertFalse(driver.closed)
+
     def test_payot_bonus_selects_the_exact_code_and_stops_before_save(self):
         self.profile['modalities']['bonus']={'payot_remittance':True}
         self.path.write_text(json.dumps(self.profile))
@@ -622,6 +836,8 @@ class SeleniumContractTests(unittest.TestCase):
                     if 'escolhatipobonifica' in script:
                         self.assertIs(args[0],chooser)
                         self.assertTrue(chooser_open)
+                        if expected=='B2':
+                            return [955,690]
                         confirm()
                         return True
                     if ".split('>>>')" in script:
@@ -643,12 +859,43 @@ class SeleniumContractTests(unittest.TestCase):
                         return args[0]
 
                 driver.execute_script=script_result
-                order={**self.order,'supplier':'PAYOT','modality':'bonus',**metadata}
-                with self.assertRaises(SubmissionPaused):
+                driver.elements['product-2']=Element(driver,'product-2')
+                driver.elements['quantity-2']=Element(driver,'quantity-2')
+                order={**self.order,'supplier':'PAYOT','modality':'bonus','items':[
+                    {'target_code':'49802','qty':6},
+                    {'target_code':'48603','qty':2},
+                    {'target_code':'49802','qty':9},
+                ],**metadata}
+                mouse=Mock()
+                mouse.click.return_value.perform.side_effect=confirm
+                with patch('selenium.webdriver.common.action_chains.ActionChains',return_value=mouse), \
+                        self.assertRaises(SubmissionPaused) as result:
                     SeleniumExecutor(self.path,self.root/'evidence',lambda _:driver).run(
                         order,self.stage,stop_before_save=True)
                 self.assertEqual(actions,[expected,'Confirma'])
+                if expected=='B2':
+                    mouse.w3c_actions.pointer_action.move_to_location.assert_called_once_with(955,690)
+                self.assertEqual(driver.elements['product-1'].value,'49802')
+                self.assertEqual(driver.elements['quantity-1'].value,'15')
+                self.assertEqual(driver.elements['product-2'].value,'48603')
+                self.assertEqual(driver.elements['quantity-2'].value,'2')
+                self.assertEqual(result.exception.draft['consolidated_count'],1)
+                self.assertEqual(result.exception.draft['units'],17)
+                self.assertEqual(order['items'][0]['qty'],6)
                 self.assertFalse(driver.submitted)
+
+    def test_protheus_keeps_first_position_and_the_original_codes_when_grouping(self):
+        order={'supplier':'PAYOT','modality':'bonus','items':[
+            {'target_code':'00123','qty':2},
+            {'target_code':'ABC-1','qty':6},
+            {'target_code':'123','qty':4},
+            {'target_code':'abc-1','qty':9},
+            {'target_code':'00999','qty':5},
+        ]}
+        rows=protheus_order_items(order)
+        self.assertEqual([(i,row['target_code'],row['qty']) for i,row in rows],
+                         [(1,'00123',2),(2,'ABC-1',15),(3,'123',4),(5,'00999',5)])
+        self.assertEqual(protheus_order_items({**order,'modality':'normal'}),list(enumerate(order['items'],1)))
 
     def test_payot_remittance_confirms_p1_and_reuses_the_row_for_a_matching_tester(self):
         self.profile['modalities']['tester']={'payot_remittance':True}

@@ -1,8 +1,9 @@
 import {collection, doc, getDocFromServer, getDocsFromServer, limit, onSnapshot, orderBy, query, runTransaction, serverTimestamp, startAfter, where} from 'firebase/firestore';
-import {addEvent, barcodeDigits, clean, csvReport, defaultPayotBonusType, digest, digits, editable, generatedPayotTester, headFields, identifyBarcodeTesters, importMetadata, now, prepareOrders, quantity, settingsDefaults, today, validCnpj, validCode, validate} from './business.mjs';
+import {addEvent, barcodeDigits, clean, csvReport, defaultPayotBonusType, digest, digits, editable, generatedPayotTester, headFields, identifyBarcodeTesters, importMetadata, now, orderErpDraft, prepareOrders, quantity, settingsDefaults, today, validCnpj, validCode, validate} from './business.mjs';
 import {parseFile,analyzeCompanyFile} from './spreadsheet.mjs';
 import {listCompanies,saveCompany,selectedCompany,bindCompany} from './empresas.mjs';
 import {organizationRef, saveOrganizationRecord} from './organizacao.mjs';
+import {ACCESS_LIMIT, ACCESS_LIMIT_MESSAGE, accessRequests, decideAccessRequest} from './solicitacoes.mjs';
 import {readPayotCatalog} from './payot-catalog.mjs';
 import {brBrandFields,displayStatus,isBrBrand,prepareBrBrandOrders,runningBrBrand,validateBrBrandOrder,waitingBrBrand} from './brbrand.mjs';
 
@@ -12,8 +13,6 @@ const visibleOrder = (order, includeLegacyRemoved = false) => operationalOrder(o
 const activeOrder = order => operationalOrder(order) && ['queued','running'].includes(displayStatus(order.status));
 const operationalProduct = product => !product.is_demo;
 const productionSettings = settings => ({...settingsDefaults, ...settings, mode:'selenium'});
-const ACCESS_LIMIT = 5;
-const ACCESS_LIMIT_MESSAGE = 'Sua empresa atingiu o limite de 5 acessos. Revogue um acesso para liberar uma vaga.';
 const QUEUE_STAGE = 'Aguardando o Piloto de Pedidos.';
 const customerLookupSupported = agent => (agent?.versao_fila || 0) >= 3;
 const resolvesCustomerName = agent => (agent?.versao_fila || 0) >= 4;
@@ -93,12 +92,16 @@ function queueTime(order) {
 }
 
 export class CloudApi {
-  constructor(db, uid, storage = null, perfil = 'administrador') {
+  constructor(db, uid, storage = null, perfil = 'administrador', actor = '') {
     this.db = db;
     this.uid = uid;
     this.storage = storage;
     this.perfil = perfil;
+    this.actor = actor;
+    this.titular = !storage && actor === uid;
     this.acessos = [];
+    this.solicitacoes = [];
+    this.accessRequestsError = false;
     this.orders = [];
     this.queue = null;
     this.organization = null;
@@ -129,7 +132,9 @@ export class CloudApi {
 
   displayOrder(order) {
     if (isBrBrand(order.supplier)) return {...order,status:displayStatus(order.status)};
-    return hasLegacyCustomerIssue(order) ? this.validateOrder(order) : order;
+    if (hasLegacyCustomerIssue(order)) order = this.validateOrder(order);
+    const draft = orderErpDraft(order);
+    return draft ? {...order,erp_draft:draft} : order;
   }
 
   start(onChange = () => {}) {
@@ -157,7 +162,7 @@ export class CloudApi {
       }, error => { this.syncError = error; notify(); });
     }
 
-    const listen = (ref, accept) => new Promise((resolve, reject) => {
+    const listen = (ref, accept, onError = error => { this.syncError = error; }) => new Promise((resolve, reject) => {
       let initialized = false;
       this.unsubscribers.push(onSnapshot(ref, {includeMetadataChanges:true}, snapshot => {
         if (snapshot.metadata.fromCache) {
@@ -171,12 +176,12 @@ export class CloudApi {
           resolve();
         }
         notify();
-      }, error => { this.syncError = error; reject(error); notify(); }));
+      }, error => { onError(error); reject(error); notify(); }));
     });
-    const loadList = (group, source = this.list(group), isVisible) => listen(source, snapshot => {
+    const loadList = (group, source = this.list(group), isVisible, onError) => listen(source, snapshot => {
       const entries = snapshot.docs.map(entry => ({...entry.data({serverTimestamps:'estimate'}), id:entry.id}));
       this[group] = isVisible ? entries.filter(isVisible) : entries;
-    });
+    }, onError);
     const loads = [
       listen(organizationRef(this.db, this.uid), snap => { this.organization = snap.data() || null; }),
       loadList('orders', query(this.list('orders'), orderBy('seq', 'desc'), limit(500)), order => this.canDisplayOrder(order)),
@@ -187,7 +192,14 @@ export class CloudApi {
       listen(this.ref('config','agent_brbrand'), snap => { this.agentBrBrand = snap.data() || {}; }),
       listen(this.ref('config','prioridade_fila'), snap => { this.priorityEnabled = snap.exists(); })
     ];
-    if (this.perfil === 'administrador') loads.push(loadList('acessos'));
+    if (this.perfil === 'administrador') {
+      loads.push(loadList('acessos'));
+      loads[0].then(() => {
+        if (this.closed || !this.organization?.codigo) return;
+        const requests = query(accessRequests(this.db, this.organization.codigo), where('status', '==', 'pendente'));
+        return loadList('solicitacoes', requests, undefined, () => { this.accessRequestsError = true; });
+      }).catch(() => {});
+    }
     return Promise.all(loads);
   }
 
@@ -232,7 +244,8 @@ export class CloudApi {
         ready:pilotOnline(this.agentBrBrand)&&this.agentBrBrand.ready === true,
         online:pilotOnline(this.agentBrBrand), last_seen:this.agentBrBrand.last_seen || ''
       }, events:events.slice(0, 12), local_date:today(),
-      acl:{perfil:this.perfil, empresa:!this.storage ? this.uid : '', acessos:this.acessos, limite_convites:ACCESS_LIMIT}};
+      acl:{perfil:this.perfil, titular:this.titular, empresa:!this.storage ? this.uid : '',
+        acessos:this.acessos, solicitacoes:this.solicitacoes, erro_solicitacoes:this.accessRequestsError, limite_convites:ACCESS_LIMIT}};
   }
 
   async saveOrganization(data) {
@@ -268,6 +281,9 @@ export class CloudApi {
         saved = await this.transaction(async transaction => {
           totalRead = undefined;
           const current = (await transaction.get(ref)).data();
+          if (!this.titular && (current?.perfil === 'administrador' || (method !== 'DELETE' && data.perfil === 'administrador'))) {
+            throw Error('Somente o titular da empresa pode conceder, alterar ou revogar acessos de administrador.');
+          }
           if (method === 'DELETE' && !current) return null;
           if (data.modo === 'novo' && current) throw Error('Este e-mail já tem acesso. Use Editar para mudar o perfil.');
           if (data.modo === 'editar' && !current) throw Error('Esse acesso foi revogado. Confira a lista da equipe.');
@@ -681,13 +697,20 @@ export class CloudApi {
   }
 
   async dispatch(path, method, data = {}) {
+    if (!['administrador', 'operador', 'consulta'].includes(this.perfil)) throw Error('Este perfil não tem acesso ao painel.');
     if (path === 'state' && method === 'GET') return this.snapshot();
     const readOnly = method === 'GET' && path.startsWith('orders/');
     if (this.perfil === 'consulta' && !readOnly) throw Error('Sua conta tem acesso de consulta.');
     if (this.perfil !== 'administrador' && (
-      ['access','products','products/payot-catalog','clients','settings','empresa','empresas','empresas/configurar'].includes(path) || path.endsWith('/reconcile')
+      ['access','access-request','products','products/payot-catalog','clients','settings','empresa','empresas','empresas/configurar'].includes(path) || path.endsWith('/reconcile')
     )) throw Error('Esta operação exige acesso de administrador.');
     if (path === 'access' && !this.storage && ['POST','DELETE'].includes(method)) return this.updateAccess(data, method);
+    if (path === 'access-request' && !this.storage && method === 'POST') {
+      if (!['aprovar','recusar'].includes(data.decisao)) throw Error('Selecione uma ação para a solicitação.');
+      await decideAccessRequest(this.db,this.organization?.codigo,data.uid,this.actor,
+        data.decisao === 'recusar' ? null : data.perfil,this.ref.bind(this));
+      return {ok:true};
+    }
     if (path === 'empresa' && !this.storage && method === 'POST') return this.saveOrganization(data);
     if (path === 'empresas' && method === 'POST') return this.saveReadingCompany(data);
     if(path==='empresas/configurar'&&method==='POST'){
@@ -744,9 +767,16 @@ export class CloudApi {
         const matches = byCnpj ? digits(data.cnpj) === digits(order.cnpj)
           : validCode(order.client_code) && clean(data.client_code).toUpperCase() === order.client_code.toUpperCase();
         if (!matches) throw Error(byCnpj ? 'Confira o CNPJ deste pedido.' : 'Confira o código do cliente deste pedido.');
-        return addEvent({...order, status:'confirmed', stage:'Conferido manualmente no ERP.'},
-          byCnpj ? 'Pedido conferido manualmente no ERP pelo CNPJ do cliente.'
-            : 'Pedido conferido manualmente no ERP pelo código do cliente.', 'success');
+        const reference = clean(data.external_ref);
+        const draft = orderErpDraft(order);
+        const expected = order.external_ref || draft?.reference;
+        const validReference = order.external_ref ? /^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$/ : /^[0-9]{3,12}$/;
+        if (!validReference.test(reference)) throw Error('Informe o número do pedido localizado no Protheus.');
+        if (expected && reference !== expected) throw Error('O número informado é diferente do número registrado para este pedido.');
+        const message = draft?.omitted?.length ? 'Envio parcial conferido manualmente no Protheus.'
+          : 'Envio conferido manualmente no Protheus.';
+        return addEvent({...order, status:'confirmed', external_ref:reference, stage:message},
+          `${message} Pedido ${reference}.`, 'success');
       }
       if (method !== 'PATCH' || !editable.has(order.status)) throw Error('Este pedido não pode ser alterado agora.');
       if (action === 'items') {

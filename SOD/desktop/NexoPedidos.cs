@@ -11,8 +11,8 @@ using Microsoft.Web.WebView2.WinForms;
 
 [assembly: AssemblyTitle("SOD Pedidos")]
 [assembly: AssemblyProduct("SOD Pedidos")]
-[assembly: AssemblyVersion("1.7.86.0")]
-[assembly: AssemblyFileVersion("1.7.86.0")]
+[assembly: AssemblyVersion("1.7.88.0")]
+[assembly: AssemblyFileVersion("1.7.88.0")]
 
 internal sealed class NexoWindow : Form
 {

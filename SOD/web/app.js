@@ -64,7 +64,9 @@ const orderClient=order=>order.client_name||(order.cnpj?formatCnpj(order.cnpj):o
 const brandMark='<img class="brand-mark" src="/assets/sod-mark.png" width="40" height="40" alt="">';
 const fmtDate=v=>new Date(v).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
 const formatCalendarDate=value=>String(value??'').replace(/^(\d{4})-(\d{2})-(\d{2})$/,'$3/$2/$1');
-const badge=o=>`<span class="badge status-${esc(o.status)}"><span class="dot"></span>${o.removido_em?'Removido anteriormente':statusNames[o.status]||esc(o.status)}</span>`;
+const partialShipment=order=>order.status==='confirmed'&&Boolean(order.erp_draft?.omitted?.length);
+const groupedOrder=order=>Boolean(order.erp_draft?.consolidated_count);
+const badge=o=>`<span class="badge status-${partialShipment(o)?'review':esc(o.status)}"><span class="dot"></span>${o.removido_em?'Removido anteriormente':partialShipment(o)?'Envio parcial':statusNames[o.status]||esc(o.status)}</span>`;
 function toast(message,error=false){const el=$('#toast');el.textContent=message;el.className='visible'+(error?' error':'');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.className='',4500)}
 async function api(path,method='GET',body){if(window.nexoCloud)return window.nexoCloud.api(path,method,body);const r=await fetch('/api/'+path,{method,headers:{'Content-Type':'application/json','X-Nexo-Local':'1'},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok){const e=new Error(d.error||'Não foi possível concluir.');e.details=d.details;throw e}return d}
 async function refresh(render=true){
@@ -325,7 +327,7 @@ function ordersTable(orders,selectable=true,positions=new Map()){
             ${state.filter==='pending'?`<div class="subtext record-issue">${esc(order.issues?.[0]||order.stage)}</div>`:''}
           </td>
           <td class="record-field" role="cell" data-label="Modalidade">${modes[order.modality]}</td>
-          <td class="record-field numeral" role="cell" data-label="Itens"><span>${formatCount(order.item_count)}<span class="subtext order-units">${formatCount(order.units)} un.</span></span></td>
+          <td class="record-field numeral" role="cell" data-label="Itens"><span>${partialShipment(order)?`${formatCount(order.erp_draft.item_count)} de ${formatCount(order.item_count-(order.erp_draft.consolidated_count||0))}`:formatCount(order.status==='confirmed'&&groupedOrder(order)?order.erp_draft.item_count:order.item_count)}<span class="subtext order-units">${formatCount(partialShipment(order)?order.erp_draft.units:order.units)} un.</span></span></td>
           <td class="record-state" role="cell"><div class="order-state-actions">${badge(order)}${priorityControl(order)}</div>${positions.has(order.id)?`<small class="queue-position numeral">${positions.get(order.id)===0?'Próximo pedido':`${formatCount(positions.get(order.id))} à frente${state.orderRepresentation?' na fila geral':''}`}</small>`:''}</td>
           <td class="record-open" role="cell"><button class="row-action" aria-label="Abrir ${esc(order.number)}" data-action="detail" data-id="${esc(order.id)}">${icon('arrow')}</button></td>
         </tr>`).join('')}</tbody>
@@ -1364,6 +1366,11 @@ function updateAccessPanel(){
   if(!list)return;
   const rows=accessRows();
   if(list.innerHTML!==rows)list.innerHTML=rows;
+  const requests=$('#access-request-list');
+  if(requests){
+    const pending=accessRequestRows();
+    if(requests.innerHTML!==pending)requests.innerHTML=pending;
+  }
   const {used,limit,full}=accessCapacity();
   const usage=$('#access-usage');
   const summary=`${formatCount(used)} de ${formatCount(limit)} vagas ocupadas`;
@@ -1379,8 +1386,27 @@ function accessRows(){
   if(!accesses.length)return '<p class="subtext">Nenhum acesso de equipe cadastrado.</p>';
   return `<ul class="workspace-access-list">${accesses.map(access=>`<li>
     <div><strong>${esc(access.id)}</strong><small>${esc(accessLabels[access.perfil])} · ${access.usuario_id?'Vinculado':'Aguardando primeiro acesso'}</small></div>
-    <div class="actions"><button type="button" class="btn btn-small" data-action="edit-access" data-email="${esc(access.id)}">Editar</button>
-    <button type="button" class="btn btn-small" data-action="revoke-access" data-email="${esc(access.id)}">Revogar</button></div>
+    ${access.perfil!=='administrador'||state.data.acl.titular?`<div class="actions"><button type="button" class="btn btn-small" data-action="edit-access" data-email="${esc(access.id)}">Editar</button>
+    <button type="button" class="btn btn-small" data-action="revoke-access" data-email="${esc(access.id)}">Revogar</button></div>`:''}
+  </li>`).join('')}</ul>`;
+}
+
+function accessRequestRows(){
+  if(state.data.acl.erro_solicitacoes)return '<p class="subtext" role="status">Não foi possível carregar as solicitações de acesso.</p>';
+  const requests=state.data.acl.solicitacoes||[];
+  if(!requests.length)return '<p class="subtext">Nenhuma solicitação pendente.</p>';
+  const {full}=accessCapacity();
+  return `<ul class="workspace-access-list">${requests.map(request=>`<li>
+    <div><strong>${esc(request.email)}</strong><small>E-mail verificado</small></div>
+    <form class="actions" data-access-request="${esc(request.id)}">
+      <select name="perfil" aria-label="Perfil para ${esc(request.email)}">
+        <option value="operador">Operador</option>
+        <option value="consulta">Consulta</option>
+        <option value="piloto">Piloto</option>
+      </select>
+      <button type="submit" name="decisao" value="recusar" class="btn btn-small">Recusar</button>
+      <button type="submit" name="decisao" value="aprovar" class="btn btn-primary btn-small" ${full?'disabled':''}>Aprovar</button>
+    </form>
   </li>`).join('')}</ul>`;
 }
 
@@ -1392,7 +1418,7 @@ function accessPanel(){
   return `<section class="panel team-access" aria-labelledby="access-heading">
     ${settingsSectionHeader('Acessos da equipe','access-heading','shield',usage)}
     <div class="executor-body">
-      <p>Adicione o e-mail da pessoa antes de compartilhar o link da empresa.</p>
+      <p>Compartilhe o código da empresa para receber solicitações ou adicione um e-mail para convidar a pessoa.</p>
       <div class="actions settings-team-actions">
         <button type="button" id="add-team-member" class="btn btn-primary btn-small" data-action="edit-access" aria-controls="access-editor" aria-expanded="false" ${full?'disabled':''}>${icon('plus')}Adicionar acesso</button>
         <button type="button" class="btn btn-small" data-action="copy-invite">Copiar link da empresa</button>
@@ -1402,6 +1428,10 @@ function accessPanel(){
         <section id="access-editor" class="access-editor" aria-labelledby="access-editor-title" hidden></section>
         <div id="member-list">${accessRows()}</div>
       </div>
+      <section class="gap-top" aria-labelledby="access-requests-title">
+        <h3 id="access-requests-title" class="section-title">Solicitações de acesso</h3>
+        <div id="access-request-list">${accessRequestRows()}</div>
+      </section>
     </div></section>`;
 }
 
@@ -1427,6 +1457,7 @@ function organizationPanel(){
 function memberPanel(email=''){
   const access=state.data.acl.acessos.find(row=>row.id===email);
   if(email&&!access)return toast('Acesso não encontrado.',true);
+  if(access?.perfil==='administrador'&&!state.data.acl.titular)return toast('Somente o titular da empresa pode alterar este acesso.',true);
   if(!access&&accessCapacity().full)return toast('Limite de acessos atingido.',true);
   const profiles=[['operador','Operador · importar, corrigir e enviar pedidos'],['administrador','Administrador · acesso completo e uso do robô'],['consulta','Consulta · acompanhar pedidos e cadastros'],['piloto','Piloto · processar a fila no computador da empresa']];
   openAccessEditor(access?'Editar acesso':'Adicionar acesso',`<form id="member-form">
@@ -1434,7 +1465,7 @@ function memberPanel(email=''){
     <div class="form-grid">
     ${field('E-mail','email',email,'email',access?'required readonly':'required maxlength="254"')}
     <div class="field"><label for="perfil">Perfil de acesso</label><select id="perfil" name="perfil" required>
-    ${profiles.map(([name,label])=>`<option value="${name}" ${access?.perfil===name?'selected':''}>${label}</option>`).join('')}</select></div>
+    ${profiles.filter(([name])=>name!=='administrador'||state.data.acl.titular).map(([name,label])=>`<option value="${name}" ${access?.perfil===name?'selected':''}>${label}</option>`).join('')}</select></div>
     </div><div class="error-text" role="alert"></div>
     <div class="actions gap-top"><button type="button" class="btn btn-small" data-action="close-access-editor">Cancelar</button>
     <button class="btn btn-primary btn-small" type="submit">Salvar acesso</button></div>
@@ -1611,6 +1642,7 @@ function detailContent(order){
   const cancel=canOperate()&&['ready','pending','queued','failed'].includes(order.status);
   const remove=Boolean(window.nexoCloud)&&canAdminister()&&order.status==='confirmed';
   const reconcile=canAdminister()&&order.status==='review'&&order.execution_mode==='selenium';
+  const omitted=order.erp_draft?.omitted;
   return `
     <div class="detail-summary">
       <div>
@@ -1624,6 +1656,11 @@ function detailContent(order){
     ${order.execution_mode==='simulation'?'<div class="notice info">Execução em simulação, sem envio ao ERP.</div>':''}
     ${order.external_ref?`<div class="notice info">${order.status==='simulated'?'Referência simulada':'Número no ERP'} <strong>${esc(order.external_ref)}</strong></div>`:''}
     ${order.stage?`<p class="detail-stage">${icon('activity')}${esc(integrationCopy(order.stage))}</p>`:''}
+    ${groupedOrder(order)?`<div class="notice info">${formatCount(order.item_count)} linhas da planilha agrupadas em ${formatCount(order.item_count-order.erp_draft.consolidated_count)} produtos no Protheus.</div>`:''}
+    ${omitted?.length?`<div class="notice">
+      <strong>${formatCount(order.erp_draft.item_count)} de ${formatCount(order.item_count-(order.erp_draft.consolidated_count||0))} produtos ${order.status==='confirmed'?'gravados':'preparados'}</strong>
+      <ul class="issue-list">${omitted.map(item=>`<li>Produto ${esc(item.position)} · Código ${esc(item.code)} · ${item.reason==='tester'?'Provador descartado na consulta':'Recusado no ERP'} </li>`).join('')}</ul>
+    </div>`:''}
     ${order.issues.length?`<div class="notice"><strong>${formatCount(order.issues.length)} ${order.issues.length===1?'pendência':'pendências'}</strong><ul class="issue-list">${order.issues.map(issue=>`<li>${esc(integrationCopy(issue))}</li>`).join('')}</ul></div>`:''}
     ${send||cancel||reconcile||remove?`<div class="actions detail-actions">
       ${send?`<button class="btn btn-primary" data-action="queue-one" data-id="${orderId}">${icon('play')}${simulationMode()?'Simular pedido':'Enviar pedido'}</button>`:''}
@@ -1744,13 +1781,18 @@ async function openReconciliation(id){
   const code=String(order.client_code??'').trim();
   const hasIdentifier=hasCnpj||Boolean(code);
   const identifier=hasCnpj?'CNPJ':'código do cliente';
+  const expected=order.external_ref||order.erp_draft?.reference;
+  const referenceInput=order.external_ref&&!/^[0-9]+$/.test(order.external_ref)
+    ?'required maxlength="40"':'required inputmode="numeric" pattern="[0-9]{3,12}" maxlength="12"';
   openPanel('Conferir envio',`
     <form id="reconcile-form" data-id="${esc(id)}">
       ${hasCnpj?field('CNPJ do cliente','cnpj',cnpj,'text','readonly class="numeral"')
         :field('Código do cliente','client_code',code,'text','readonly class="numeral"')}
+      ${field('Número do pedido no Protheus','external_ref','','text',referenceInput)}
       <div class="notice">${hasIdentifier
-        ?`Localize o cliente pelo ${identifier} no ERP e registre a conferência depois de verificar que o pedido foi gravado.`
-        :'O pedido precisa de um CNPJ ou código do cliente para registrar a conferência.'}</div>
+        ?`Localize o cliente pelo ${identifier} e digite o número do pedido gravado que aparece na lista do Protheus.${expected?` Número da ficha do Piloto <strong>${esc(expected)}</strong>.`:''}`
+        :'O pedido precisa de um CNPJ ou código do cliente para registrar a conferência.'}
+      </div>
       <div id="panel-error" class="error-text" role="alert"></div>
     </form>`,
     `<button class="btn" data-action="close-panel">Voltar</button><button class="btn btn-primary" type="submit" form="reconcile-form" ${hasIdentifier?'':'disabled'}>Registrar conferência</button>`);
@@ -1880,6 +1922,24 @@ document.addEventListener('submit',async event=>{
   const form=event.target;
   if(form.id==='access-form')return;
   event.preventDefault();
+  if(form.dataset.accessRequest){
+    const revision=workspaceRevision;
+    const button=event.submitter;
+    if(!button||form.dataset.submitting)return;
+    const decisao=button.value;
+    form.dataset.submitting='true';
+    button.disabled=true;
+    try{
+      await api('access-request','POST',{uid:form.dataset.accessRequest,decisao,perfil:form.elements.perfil.value});
+      if(revision===workspaceRevision)toast(decisao==='aprovar'?'Acesso aprovado.':'Solicitação recusada.');
+    }catch(error){
+      if(revision===workspaceRevision)toast(error.message,true);
+    }finally{
+      delete form.dataset.submitting;
+      if(button.isConnected)button.disabled=decisao==='aprovar'&&accessCapacity().full;
+    }
+    return;
+  }
   if(form.id==='pdf-transform-form'){await transformPdfFile(form);return;}
   if(form.id==='payot-catalog-form'){await submitPayotCatalog(form,event.submitter);return;}
   if(form.id==='company-form'){await saveCompanyForm(form);return;}

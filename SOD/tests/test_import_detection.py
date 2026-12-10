@@ -20,6 +20,22 @@ class ImportDetectionTests(unittest.TestCase):
         parsed = read_spreadsheet('pedido.csv', 'Produto;Qt. Pedida;Código Payot\nProduto A;6;5702\nProduto B;12;48613\n'.encode())
         self.assertEqual([(item['target_code'],item['sale_qty']) for item in parsed['items']], [('5702',6),('48613',12)])
 
+    def test_codigo_payot_deslocado_e_referencia_alternativa_preservam_a_bonificacao(self):
+        data = (
+            'Pedido;Cliente / Empresa;Produto;QTD VD;Código Payot;Descrição na Tabela Payot;'
+            'Código de origem;EAN;Referência do pedido;QTD BNF\n'
+            '912102;Loja teste;Chocolate;0;49805;;871895;7896609551363;912102;9\n'
+            ';Loja teste;Canela;0;;049802;871896;7896609551370;912102;9\n'
+            '912102;Loja teste;Produto sem código;0;;;771204;7896609549766;912102;6\n'
+        )
+        profile = {'fornecedor':'PAYOT','colunas':{'descricao':'Descrição','codigo_erp':'Código ERP','quantidade':'Quantidade'}}
+        parsed = read_spreadsheet('pedido.csv',data.encode(),reading_profile=profile)
+        self.assertEqual([(item['target_code'],item['bonus_qty']) for item in parsed['items']],
+                         [('49805',9),('049802',9),('',6)])
+        self.assertEqual(parsed['items'][1]['dados_origem']['codigo_payot_recuperado_de'],'F3')
+        self.assertEqual(parsed['order_groups'][0]['reference'],'912102')
+        self.assertEqual(parsed['order_groups'][0]['rows'],[2,3,4])
+
     def test_identifica_pela_descricao_pv_independente_do_codigo(self):
         for item in [{'description':'PV Batom'}, {'description':'  pv-Batom'},
                      {'description':'Base','descricao_provador_por_ean':'PV Base'}]:

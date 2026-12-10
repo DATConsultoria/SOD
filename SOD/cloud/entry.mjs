@@ -8,6 +8,7 @@ import {organizationName} from './business.mjs';
 import {assertOrganizationNameAvailable, organizationRef, readEmailCorrection, readPendingOrganization,
   resolveOrganization, saveEmailCorrection, saveOrganizationRecord, savePendingOrganization, validOrganizationCode} from './organizacao.mjs';
 import {SupabaseStore} from './supabase-store.mjs';
+import {readAccessRequest, requestCompanyAccess} from './solicitacoes.mjs';
 import config from './firebase-config.json';
 
 const app = initializeApp(config);
@@ -23,6 +24,7 @@ let rememberOnAccess;
 const correctionKey = 'fluxo.cadastro.correcao-email';
 const lastCompanyKey = 'fluxo.acesso.empresa';
 const rememberedLoginKey = 'fluxo.acesso.lembrado';
+const accessRequestKey = 'sod.acesso.solicitacao';
 const minimumPasswordLength = 15;
 let correctionSession;
 try { correctionSession = JSON.parse(sessionStorage.getItem(correctionKey)); } catch {}
@@ -36,6 +38,8 @@ const accessModes = {
   signin:['Entrar','Acesse o painel de pedidos da sua empresa.','Entrar'],
   company:['Cadastrar empresa','Use um e-mail ao qual você tem acesso para criar a conta administradora.','Cadastrar empresa'],
   invite:['Criar conta com convite','Use o código da empresa e o mesmo e-mail que o administrador autorizou.','Criar conta'],
+  request:['Solicitar acesso','Crie sua conta com o código da empresa. O acesso depende da aprovação da equipe.','Criar conta e solicitar acesso'],
+  'request-signin':['Solicitar acesso','Entre com sua conta e informe o código da empresa.','Entrar e solicitar acesso'],
   signup:['Crie sua conta','Confirme seu e-mail para acessar o salesorderdesk.','Criar conta'],
   reset:['Redefina sua senha','Enviaremos um link de recuperação para a sua caixa de entrada.','Enviar link'],
   recover:['Recuperar código','Entre com seu e-mail e senha para continuar o cadastro ou consultar o código da sua empresa.','Recuperar código'],
@@ -150,11 +154,26 @@ async function useAccount(user, refresh = false) {
   if (selectAccount(user)) await resumeAccess(user, ++generation, refresh);
 }
 
-async function signIn(email, password, remember) {
+function rememberAccessRequest(user, code) {
+  try {
+    if (code) sessionStorage.setItem(accessRequestKey, JSON.stringify({uid:user.uid,code}));
+    else sessionStorage.removeItem(accessRequestKey);
+  } catch {}
+}
+
+function pendingAccessRequest(user, code) {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(accessRequestKey));
+    return saved?.uid === user.uid && saved.code === code;
+  } catch { return false; }
+}
+
+async function signIn(email, password, remember, askAccess = false) {
   changingCredentials = true;
   try {
     await setPersistence(auth, remember ? browserLocalPersistence : browserSessionPersistence);
     const {user} = await signInWithEmailAndPassword(auth, email, password);
+    if (askAccess) rememberAccessRequest(user, companyCode());
     rememberOnAccess = remember;
     await useAccount(user);
   } finally { changingCredentials = false; }
@@ -228,7 +247,8 @@ function showEntry() {
     ${supabase?'':codeField(code, false)}`;
   const [title, description, label] = accessModes.signin;
   authPage(title, description, fields, label,
-    '<div class="access-links"><button type="button" id="switch-account">Usar outra conta</button><button type="button" id="reset-saved-account">Esqueci minha senha</button></div>');
+    '<div class="access-links"><button type="button" id="switch-account">Usar outra conta</button><button type="button" id="reset-saved-account">Esqueci minha senha</button>'
+      + (supabase ? '' : '<button type="button" id="request-saved-account">Solicitar acesso</button>') + '</div>');
 
   function switchForm(mode, address = '') {
     showLogin(mode, address);
@@ -236,6 +256,16 @@ function showEntry() {
   }
   document.getElementById('switch-account').addEventListener('click', () => switchForm('signin'));
   document.getElementById('reset-saved-account').addEventListener('click', () => switchForm('reset', user.email));
+  document.getElementById('request-saved-account')?.addEventListener('click', () => {
+    const enteredCode = new FormData(document.getElementById('access-form')).get('empresa');
+    if (!validOrganizationCode(enteredCode)) {
+      document.getElementById('access-company')?.focus();
+      return message('Informe o código de 10 dígitos da empresa.', true);
+    }
+    setCompany(enteredCode);
+    rememberAccessRequest(user, enteredCode);
+    return withAccessControls(document.querySelector('.access-card'), () => useAccount(user, true));
+  });
   const form = document.getElementById('access-form');
   form.addEventListener('submit', event => {
     event.preventDefault();
@@ -249,9 +279,10 @@ function showEntry() {
 function showLogin(mode = 'signin', address = undefined) {
   const createCompany = mode === 'company';
   const joinCompany = mode === 'invite';
-  const create = createCompany || joinCompany || mode === 'signup';
+  const askAccess = mode === 'request' || mode === 'request-signin';
+  const create = createCompany || joinCompany || mode === 'request' || mode === 'signup';
   const reset = mode === 'reset';
-  const usesCode = !supabase && (mode === 'signin' || joinCompany);
+  const usesCode = !supabase && (mode === 'signin' || joinCompany || askAccess);
   const saved = mode === 'signin' && !auth.currentUser ? rememberedLogin() : null;
   const savedAccount = saved && (address === undefined || address.trim().toLowerCase() === saved.email.toLowerCase());
   const code = companyCode() || (savedAccount ? saved.code : '');
@@ -267,9 +298,10 @@ function showLogin(mode = 'signin', address = undefined) {
   const links = mode === 'signin'
     ? (!auth.currentUser && correctionSession?.email ? '<div class="access-links"><button type="button" id="resume-correction">Continuar cadastro</button></div>' : '') + (supabase
       ? '<div class="access-links"><button type="button" id="access-signup">Criar conta</button></div>'
-      : '<section class="access-register" aria-labelledby="first-access-title"><h2 id="first-access-title">Primeiro acesso</h2><div><button type="button" class="btn" id="access-register-company">Cadastrar empresa</button><button type="button" class="btn" id="access-join-company">Criar conta com convite</button></div></section>')
+      : '<section class="access-register" aria-labelledby="first-access-title"><h2 id="first-access-title">Primeiro acesso</h2><div><button type="button" class="btn" id="access-request-company">Solicitar acesso</button><button type="button" class="btn" id="access-register-company">Cadastrar empresa</button><button type="button" class="btn" id="access-join-company">Criar conta com convite</button></div></section>')
     : '<div class="access-links"><button type="button" id="access-login">'
       + (joinCompany ? 'Já tenho conta' : 'Voltar para entrar') + '</button>'
+      + (mode === 'request' ? '<button type="button" id="request-signin">Já tenho conta</button>' : '')
       + (createCompany ? '<button type="button" id="access-recover">Já comecei o cadastro</button>' : '') + '</div>';
   const [title, description, label] = accessModes[mode];
   authPage(title, description, fields, label, links);
@@ -277,7 +309,7 @@ function showLogin(mode = 'signin', address = undefined) {
     document.getElementById(button)?.addEventListener('click', () => {
       if (document.querySelector('#access-form [type="submit"]').disabled) return;
       const code = document.getElementById('access-company')?.value;
-      if ((nextMode === 'signin' || nextMode === 'invite') && validOrganizationCode(code)) setCompany(code);
+      if (['signin','invite','request','request-signin'].includes(nextMode) && validOrganizationCode(code)) setCompany(code);
       showLogin(nextMode, document.getElementById('access-email').value);
       document.querySelector('.access-card h1').focus();
     });
@@ -287,6 +319,8 @@ function showLogin(mode = 'signin', address = undefined) {
   selectMode('access-signup', 'signup');
   selectMode('access-register-company', 'company');
   selectMode('access-join-company', 'invite');
+  selectMode('access-request-company', 'request');
+  selectMode('request-signin', 'request-signin');
   selectMode('access-recover', 'recover');
   document.getElementById('resume-correction')?.addEventListener('click', () => {
     if (document.querySelector('#access-form [type="submit"]').disabled) return;
@@ -330,6 +364,7 @@ function showLogin(mode = 'signin', address = undefined) {
         await setPersistence(auth, browserSessionPersistence);
         const {user} = await createUserWithEmailAndPassword(auth, email, password);
         if (!selectAccount(user)) return;
+        if (askAccess) rememberAccessRequest(user, companyCode());
         let saved = true;
         if (createCompany) {
           try { await savePendingOrganization(db, user.uid, nome); }
@@ -346,9 +381,15 @@ function showLogin(mode = 'signin', address = undefined) {
         message('Se houver uma conta para este e-mail, você receberá um link de recuperação.');
       } else {
         if (mode === 'recover') setCompany('');
-        await signIn(email, password, mode === 'signin' ? data.has('remember') : undefined);
+        await signIn(email, password, mode === 'signin' ? data.has('remember') : undefined, askAccess);
       }
     } catch (error) {
+      if (mode === 'request' && error.code === 'auth/email-already-in-use') {
+        showLogin('request-signin', email);
+        message('Use a senha da sua conta para enviar a solicitação.');
+        document.getElementById('access-password').focus();
+        return;
+      }
       if (joinCompany && error.code === 'auth/email-already-in-use') {
         showLogin('signin', email);
         message('Este e-mail já tem uma conta. Entre com a senha cadastrada para acessar a empresa.');
@@ -602,6 +643,24 @@ function enterVerifiedSession(user, pendingName) {
   showCompanyCodeEntry(user, 'Este link usa o código anterior. Peça à empresa o novo código de 10 dígitos.');
 }
 
+function showRequestStatus(user, status, retry = false) {
+  const pending = status === 'pendente';
+  const code = companyCode();
+  const title = retry ? 'Solicitar acesso' : pending ? 'Solicitação enviada' : 'Solicitação recusada';
+  const description = retry ? 'Confira o código da empresa e tente novamente.'
+    : pending ? 'A equipe da empresa precisa aprovar sua solicitação.' : 'Fale com o administrador da empresa se ainda precisar de acesso.';
+  authPage(title, description, codeField(code), retry ? 'Enviar solicitação' : 'Verificar acesso', accessExit);
+  bindAccessExit();
+  document.getElementById('access-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const chosen = new FormData(event.currentTarget).get('empresa');
+    if (!validOrganizationCode(chosen)) return message('Informe o código de 10 dígitos da empresa.', true);
+    setCompany(chosen);
+    if (retry || chosen !== code) rememberAccessRequest(user, chosen);
+    return openWorkspace(user);
+  });
+}
+
 async function openWorkspace(user) {
   const revision = ++generation;
   const code = companyCode();
@@ -616,7 +675,9 @@ async function openWorkspace(user) {
     });
     const scope = await Promise.race([selectWorkspace(user), deadline]);
     if (revision !== generation) return;
-    connection = new CloudApi(db, scope.empresa, supabase ? new SupabaseStore(supabase, user) : null, scope.perfil);
+    if (pendingAccessRequest(user,code)) rememberAccessRequest(user,'');
+    connection = new CloudApi(db, scope.empresa, supabase ? new SupabaseStore(supabase, user) : null,
+      scope.perfil, user.uid);
     adapter = connection;
     if (scope.membership) {
       const reset = () => {
@@ -642,6 +703,19 @@ async function openWorkspace(user) {
       connection?.close();
       adapter = undefined;
       if (error.code === 'company-access') {
+        const requested = pendingAccessRequest(user,code);
+        if (validOrganizationCode(code)) {
+          try {
+            const status = requested ? await requestCompanyAccess(db,code,user)
+              : (await readAccessRequest(db,code,user.uid))?.status;
+            if (revision !== generation) return;
+            if (requested) rememberAccessRequest(user,'');
+            if (['pendente','recusada'].includes(status)) return showRequestStatus(user,status);
+          } catch {
+            if (revision !== generation) return;
+            if (requested) return showRequestStatus(user,'',true);
+          }
+        }
         const own = await getDocFromServer(organizationRef(db, user.uid)).then(snapshot => snapshot.data()).catch(() => null);
         if (revision !== generation) return;
         if (own && !own.nome_chave && own.codigo === companyCode()) {

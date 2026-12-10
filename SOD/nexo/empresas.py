@@ -52,12 +52,15 @@ def selecionar_empresa(settings,identifier):
     if not company:raise ValueError('Selecione uma representação cadastrada antes de importar.')
     return company
 
-def mapear_perfil(headers,columns,profile):
+def mapear_perfil(headers,columns,profile,equivalent_headers=None):
     result = dict(columns or {})
     for name,value in profile.get('colunas',{}).items():
         field = CAMPOS.get(name)
         if not field or field in result or not value:continue
         matches = [index for index,header in enumerate(headers) if normal(header)==normal(value)]
+        equivalents = (equivalent_headers or {}).get(field,())
+        if not matches and normal(value) in equivalents:
+            matches = [index for index,header in enumerate(headers) if normal(header) in equivalents]
         if len(matches)!=1:
             message = f'A coluna “{value}” está repetida. Confira as colunas deste arquivo.' if matches else f'A coluna “{value}” configurada para {profile.get("nome","a empresa")} não foi encontrada. Confira o perfil ou ajuste as colunas deste arquivo.'
             raise ValueError(message,{'headers':headers,'mapping':result})

@@ -64,7 +64,9 @@ const orderClient=order=>order.client_name||(order.cnpj?formatCnpj(order.cnpj):o
 const brandMark='<img class="brand-mark" src="/assets/sod-mark.png" width="40" height="40" alt="">';
 const fmtDate=v=>new Date(v).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
 const formatCalendarDate=value=>String(value??'').replace(/^(\d{4})-(\d{2})-(\d{2})$/,'$3/$2/$1');
-const badge=o=>`<span class="badge status-${esc(o.status)}"><span class="dot"></span>${o.removido_em?'Removido anteriormente':statusNames[o.status]||esc(o.status)}</span>`;
+const partialShipment=order=>order.status==='confirmed'&&Boolean(order.erp_draft?.omitted?.length);
+const groupedOrder=order=>Boolean(order.erp_draft?.consolidated_count);
+const badge=o=>`<span class="badge status-${partialShipment(o)?'review':esc(o.status)}"><span class="dot"></span>${o.removido_em?'Removido anteriormente':partialShipment(o)?'Envio parcial':statusNames[o.status]||esc(o.status)}</span>`;
 function toast(message,error=false){const el=$('#toast');el.textContent=message;el.className='visible'+(error?' error':'');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.className='',4500)}
 async function api(path,method='GET',body){if(window.nexoCloud)return window.nexoCloud.api(path,method,body);const r=await fetch('/api/'+path,{method,headers:{'Content-Type':'application/json','X-Nexo-Local':'1'},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok){const e=new Error(d.error||'Não foi possível concluir.');e.details=d.details;throw e}return d}
 async function refresh(render=true){
@@ -325,7 +327,7 @@ function ordersTable(orders,selectable=true,positions=new Map()){
             ${state.filter==='pending'?`<div class="subtext record-issue">${esc(order.issues?.[0]||order.stage)}</div>`:''}
           </td>
           <td class="record-field" role="cell" data-label="Modalidade">${modes[order.modality]}</td>
-          <td class="record-field numeral" role="cell" data-label="Itens"><span>${formatCount(order.item_count)}<span class="subtext order-units">${formatCount(order.units)} un.</span></span></td>
+          <td class="record-field numeral" role="cell" data-label="Itens"><span>${partialShipment(order)?`${formatCount(order.erp_draft.item_count)} de ${formatCount(order.item_count-(order.erp_draft.consolidated_count||0))}`:formatCount(order.status==='confirmed'&&groupedOrder(order)?order.erp_draft.item_count:order.item_count)}<span class="subtext order-units">${formatCount(partialShipment(order)?order.erp_draft.units:order.units)} un.</span></span></td>
           <td class="record-state" role="cell"><div class="order-state-actions">${badge(order)}${priorityControl(order)}</div>${positions.has(order.id)?`<small class="queue-position numeral">${positions.get(order.id)===0?'Próximo pedido':`${formatCount(positions.get(order.id))} à frente${state.orderRepresentation?' na fila geral':''}`}</small>`:''}</td>
           <td class="record-open" role="cell"><button class="row-action" aria-label="Abrir ${esc(order.number)}" data-action="detail" data-id="${esc(order.id)}">${icon('arrow')}</button></td>
         </tr>`).join('')}</tbody>
@@ -1640,6 +1642,7 @@ function detailContent(order){
   const cancel=canOperate()&&['ready','pending','queued','failed'].includes(order.status);
   const remove=Boolean(window.nexoCloud)&&canAdminister()&&order.status==='confirmed';
   const reconcile=canAdminister()&&order.status==='review'&&order.execution_mode==='selenium';
+  const omitted=order.erp_draft?.omitted;
   return `
     <div class="detail-summary">
       <div>
@@ -1653,6 +1656,11 @@ function detailContent(order){
     ${order.execution_mode==='simulation'?'<div class="notice info">Execução em simulação, sem envio ao ERP.</div>':''}
     ${order.external_ref?`<div class="notice info">${order.status==='simulated'?'Referência simulada':'Número no ERP'} <strong>${esc(order.external_ref)}</strong></div>`:''}
     ${order.stage?`<p class="detail-stage">${icon('activity')}${esc(integrationCopy(order.stage))}</p>`:''}
+    ${groupedOrder(order)?`<div class="notice info">${formatCount(order.item_count)} linhas da planilha agrupadas em ${formatCount(order.item_count-order.erp_draft.consolidated_count)} produtos no Protheus.</div>`:''}
+    ${omitted?.length?`<div class="notice">
+      <strong>${formatCount(order.erp_draft.item_count)} de ${formatCount(order.item_count-(order.erp_draft.consolidated_count||0))} produtos ${order.status==='confirmed'?'gravados':'preparados'}</strong>
+      <ul class="issue-list">${omitted.map(item=>`<li>Produto ${esc(item.position)} · Código ${esc(item.code)} · ${item.reason==='tester'?'Provador descartado na consulta':'Recusado no ERP'} </li>`).join('')}</ul>
+    </div>`:''}
     ${order.issues.length?`<div class="notice"><strong>${formatCount(order.issues.length)} ${order.issues.length===1?'pendência':'pendências'}</strong><ul class="issue-list">${order.issues.map(issue=>`<li>${esc(integrationCopy(issue))}</li>`).join('')}</ul></div>`:''}
     ${send||cancel||reconcile||remove?`<div class="actions detail-actions">
       ${send?`<button class="btn btn-primary" data-action="queue-one" data-id="${orderId}">${icon('play')}${simulationMode()?'Simular pedido':'Enviar pedido'}</button>`:''}
@@ -1773,13 +1781,18 @@ async function openReconciliation(id){
   const code=String(order.client_code??'').trim();
   const hasIdentifier=hasCnpj||Boolean(code);
   const identifier=hasCnpj?'CNPJ':'código do cliente';
+  const expected=order.external_ref||order.erp_draft?.reference;
+  const referenceInput=order.external_ref&&!/^[0-9]+$/.test(order.external_ref)
+    ?'required maxlength="40"':'required inputmode="numeric" pattern="[0-9]{3,12}" maxlength="12"';
   openPanel('Conferir envio',`
     <form id="reconcile-form" data-id="${esc(id)}">
       ${hasCnpj?field('CNPJ do cliente','cnpj',cnpj,'text','readonly class="numeral"')
         :field('Código do cliente','client_code',code,'text','readonly class="numeral"')}
+      ${field('Número do pedido no Protheus','external_ref','','text',referenceInput)}
       <div class="notice">${hasIdentifier
-        ?`Localize o cliente pelo ${identifier} no ERP e registre a conferência depois de verificar que o pedido foi gravado.`
-        :'O pedido precisa de um CNPJ ou código do cliente para registrar a conferência.'}</div>
+        ?`Localize o cliente pelo ${identifier} e digite o número do pedido gravado que aparece na lista do Protheus.${expected?` Número da ficha do Piloto <strong>${esc(expected)}</strong>.`:''}`
+        :'O pedido precisa de um CNPJ ou código do cliente para registrar a conferência.'}
+      </div>
       <div id="panel-error" class="error-text" role="alert"></div>
     </form>`,
     `<button class="btn" data-action="close-panel">Voltar</button><button class="btn btn-primary" type="submit" form="reconcile-form" ${hasIdentifier?'':'disabled'}>Registrar conferência</button>`);

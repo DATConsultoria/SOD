@@ -156,4 +156,29 @@ test('ACL do SOD no Firestore Emulator', {skip:!address, timeout:180000}, async 
     await deny(() => get(rejected,workspace('clients','existente')));
     assert.equal((await get(owner,quota)).data().total,5);
   });
+
+  await t.test('recusa após a tentativa libera o próximo pedido do Piloto e preserva os produtos omitidos', async () => {
+    const worker_id = 'worker-teste';
+    const first = workspace('orders','pedido-recusado');
+    const next = workspace('orders','pedido-seguinte');
+    const queued = {seq:1,status:'queued',submission_started:false,attempts:0,external_ref:'',
+      is_demo:false,execution_mode:'selenium',supplier:'PAYOT',issues:[],items:[{qty:2},{qty:1}],
+      entrada_fila:serverTimestamp()};
+    await send(fixtures,workspace('config','agent'),{worker_id,versao_fila:7});
+    await send(fixtures,first,{...queued,id:'pedido-recusado'});
+    await send(fixtures,next,{...queued,id:'pedido-seguinte',seq:2});
+
+    await edit(pilot,first,{status:'running',worker_id,attempts:1});
+    await edit(pilot,first,{submission_started:true});
+    await deny(() => edit(pilot,first,{status:'failed'}));
+    await edit(pilot,first,{status:'review',stage:'Gravação recusada. A fila seguirá para o próximo pedido.'});
+    assert.equal((await get(pilot,first)).data().status,'review');
+
+    await edit(pilot,next,{status:'running',worker_id,attempts:1});
+    const events = [{message:'Gravando pedido no ERP',erp_draft:{attempt:1,reference:'000456',
+      item_count:1,units:2,omitted:[{position:2,code:'1234',reason:'rejected'}]}}];
+    await edit(pilot,next,{submission_started:true,events});
+    await edit(pilot,next,{status:'confirmed',external_ref:'000456',events});
+    assert.deepEqual((await get(pilot,next)).data().events,events);
+  });
 });

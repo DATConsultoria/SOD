@@ -17,10 +17,12 @@ test('conferência manual valida o CNPJ do próprio pedido e preserva a referên
   await assert.rejects(admin.dispatch(path,'POST',{cnpj:'11444777000161'}), /CNPJ/);
   await assert.rejects(admin.dispatch(path,'POST',{external_ref:'11222333000181'}), /CNPJ/);
   assert.equal(order.status,'review');
-  await admin.dispatch(path,'POST',{cnpj:'11.222.333/0001-81'});
+  await assert.rejects(admin.dispatch(path,'POST',{cnpj:order.cnpj}), /número do pedido/);
+  await assert.rejects(admin.dispatch(path,'POST',{cnpj:order.cnpj,external_ref:'ERP-16'}), /diferente/);
+  await admin.dispatch(path,'POST',{cnpj:'11.222.333/0001-81',external_ref:'ERP-15'});
   assert.equal(order.status,'confirmed');
   assert.equal(order.external_ref,'ERP-15');
-  assert.match(order.events[0].message,/CNPJ/);
+  assert.match(order.events[0].message,/ERP-15/);
   await assert.rejects(admin.dispatch(path,'POST',{cnpj:order.cnpj}), /em conferência/);
 });
 

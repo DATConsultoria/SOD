@@ -176,11 +176,13 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'CNPJ'):
             recovered.reconcile(order['id'],'123456')
         self.assertEqual(recovered.order(order['id'])['status'],'review')
-        recovered.reconcile(order['id'],order['cnpj'])
+        with self.assertRaisesRegex(ValueError,'número do pedido'):
+            recovered.reconcile(order['id'],order['cnpj'])
+        recovered.reconcile(order['id'],order['cnpj'],'000432')
         confirmed = recovered.order(order['id'])
         self.assertEqual(confirmed['status'],'confirmed')
-        self.assertEqual(confirmed['external_ref'],'')
-        self.assertIn('CNPJ',confirmed['events'][0]['message'])
+        self.assertEqual(confirmed['external_ref'],'000432')
+        self.assertIn('000432',confirmed['events'][0]['message'])
 
     def test_uncertain_selenium_result_is_never_retried_automatically(self):
         order=self.add();self.store.enqueue([order['id']],'selenium',True)

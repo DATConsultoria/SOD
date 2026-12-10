@@ -250,6 +250,9 @@ export function addEvent(order, message, level = 'info') {
   const updated_at = now();
   return {...order, updated_at, events:[{ message, level, created_at:updated_at }, ...(order.events || [])].slice(0, 25)};
 }
+export function orderErpDraft(order) {
+  return order.events?.find(event => event.erp_draft?.attempt === (order.attempts ?? 0))?.erp_draft;
+}
 export async function digest(value) {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('');
@@ -263,6 +266,8 @@ export function csvReport(orders) {
     const safe = unsafe ? `'${value}` : value;
     return `"${safe.replaceAll('"', '""')}"`;
   };
-  const rows = orders.filter(order => order.status !== 'cancelled').map(order => keys.map(key => order[key]));
+  const rows = orders.filter(order => order.status !== 'cancelled').map(order =>
+    keys.map(key => key === 'status' && order.status === 'confirmed' && orderErpDraft(order)?.omitted?.length
+      ? 'Envio parcial' : order[key]));
   return '\ufeff' + [headers, ...rows].map(row => row.map(quote).join(';')).join('\r\n');
 }

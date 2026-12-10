@@ -153,20 +153,24 @@ def consecutive_orders(rows, headers, items, header_index):
     tax_id = locate(['cnpjdocliente','cnpjcliente','cnpj'])
     if ref is None or customer is None:
         return []
+    references = [column for column, key in enumerate(keys) if key in ('referenciadopedido','referenciapedido')]
+    def value_at(row,column):
+        return clean(row[column]) if column is not None and column < len(row) else ''
+    def reference_at(row):
+        return value_at(row,ref) or (value_at(row,references[0]) if len(references)==1 else '')
     city, uf, date = locate(['cidade','municipio']), locate(['uf','estado']), locate(['data','datadopedido','datapedido'])
     delivery = locate(['dataentrega','datadeentrega'])
-    def distinct(column):
-        return {normalized(rows[item['row']-1][column]) for item in items
-                if column < len(rows[item['row']-1]) and clean(rows[item['row']-1][column])}
-    identified = all(all(column < len(rows[item['row']-1]) and clean(rows[item['row']-1][column]) for column in (ref,customer))
-                     for item in items)
-    if not identified and all(len(distinct(column)) <= 1 for column in (ref, customer)):
+    source_rows = [rows[item['row']-1] for item in items]
+    def customer_at(row): return value_at(row,customer)
+    def distinct(read): return {normalized(value) for row in source_rows if (value := read(row))}
+    identified = all(reference_at(row) and customer_at(row) for row in source_rows)
+    if not identified and len(distinct(reference_at)) <= 1 and len(distinct(customer_at)) <= 1:
         return []
     groups, seen = [], set()
     for item in items:
         row = rows[item['row'] - 1]
-        def value(column): return clean(row[column]) if column is not None and column < len(row) else ''
-        reference, client_name, raw_cnpj = value(ref), value(customer), value(tax_id)
+        def value(column): return value_at(row,column)
+        reference, client_name, raw_cnpj = reference_at(row), customer_at(row), value(tax_id)
         cnpj = digits(raw_cnpj)
         if not reference or not client_name:
             raise ValueError(f'Linha {item["row"]}: informe o número do pedido e o nome do cliente para separar os pedidos.')
@@ -350,7 +354,9 @@ def read_spreadsheet(filename, raw, custom_mapping=None,reading_profile=None,_sh
     if header_index>=len(rows):raise ValueError('A linha do cabeçalho configurada não existe nesta planilha.')
     headers = [clean(h) or f'Coluna {i+1}' for i,h in enumerate(rows[header_index])]
     cnpj_columns = [rotulo_cnpj(header) for header in headers]
-    custom_mapping = mapear_perfil(headers,custom_mapping,reading_profile)
+    supplier = reading_profile.get('fornecedor')
+    equivalents = ALIASES if supplier == 'PAYOT' else {}
+    custom_mapping = mapear_perfil(headers,custom_mapping,reading_profile,equivalents)
     mapping = {}
     for field, aliases in ALIASES.items():
         found = [i for i,h in enumerate(headers) if normalized(h) in aliases]
@@ -392,6 +398,18 @@ def read_spreadsheet(filename, raw, custom_mapping=None,reading_profile=None,_sh
         raise ValueError('Identifique as colunas Descrição e Quantidade de venda.', {'headers':headers, 'mapping':mapping})
     if 'ean' not in mapping and 'source_code' not in mapping and 'target_code' not in mapping:
         raise ValueError('A planilha precisa ter EAN, código de origem ou código ERP.')
+    code_column = mapping.get('target_code')
+    labels = [normalized(header) for header in headers]
+    misplaced_columns = []
+    if (supplier in (None,'PAYOT') and 'codigopayot' in labels and code_column is not None
+            and labels[code_column] in ALIASES['target_code']):
+        occupied = set(mapping.values())
+        misplaced_columns = [
+            column for column, header in enumerate(rows[header_index]) if column not in occupied and (
+                labels[column] in ALIASES['target_code'] or labels[column]=='descricaonatabelapayot'
+                or (not clean(header) and abs(column-code_column)==1))
+        ]
+    catalog_status = labels.index('conferenciapayot') if 'conferenciapayot' in labels else None
     items = []
     catalogue_rows = 0
     catalogues, warnings = tester_catalogues(sheets)
@@ -418,6 +436,17 @@ def read_spreadsheet(filename, raw, custom_mapping=None,reading_profile=None,_sh
                 item['input_errors'].append(str(exc))
         if item['target_code'].upper() in ['#N/D','#N/A','#REF!','#VALOR!'] or item['target_code'].startswith('='):
             item['target_code'] = ''
+        recovered_column = None
+        catalog_pending = (catalog_status is not None and catalog_status < len(row)
+                           and clean(row[catalog_status]).lower().startswith('pendente — '))
+        if (not item['target_code'] and not catalog_pending and (item['sale_qty'] or item['bonus_qty'])
+                and (item['ean'] or item['description'])):
+            candidates = {code:column for column in misplaced_columns if column < len(row)
+                          and re.fullmatch(r'[0-9]{4,7}',code := identifier(row[column]))}
+            if len(candidates) == 1:
+                item['target_code'],recovered_column = next(iter(candidates.items()))
+            elif len(candidates) > 1:
+                item['input_errors'].append('Há mais de um código Payot fora da coluna nesta linha. Confira o produto.')
         if not item['sale_qty'] and not item['bonus_qty'] and not item['input_errors']:
             continue
         if catalogues:
@@ -426,6 +455,8 @@ def read_spreadsheet(filename, raw, custom_mapping=None,reading_profile=None,_sh
         item['dados_origem'] = {'aba':source_sheet, 'linha_origem':index, 'campos':[
             {'campo':headers[column], 'valor':clean(value), 'celula':celula(column,index)}
             for column, value in enumerate(row[:len(headers)]) if not cnpj_columns[column] and clean(value)]}
+        if recovered_column is not None:
+            item['dados_origem']['codigo_payot_recuperado_de'] = celula(recovered_column,index)
         items.append(item)
     if not items:
         if catalogue_rows:

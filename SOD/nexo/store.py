@@ -49,8 +49,11 @@ class Store:
                 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL);
             ''')
             db.execute('BEGIN IMMEDIATE')
-            if not any(column['name'] == 'bonus_type' for column in db.execute('PRAGMA table_info(orders)')):
+            columns = {column['name'] for column in db.execute('PRAGMA table_info(orders)')}
+            if 'bonus_type' not in columns:
                 db.execute("ALTER TABLE orders ADD COLUMN bonus_type TEXT NOT NULL DEFAULT ''")
+            if 'erp_draft' not in columns:
+                db.execute("ALTER TABLE orders ADD COLUMN erp_draft TEXT NOT NULL DEFAULT 'null'")
             for key,value in DEFAULT_SETTINGS.items():
                 db.execute('INSERT OR IGNORE INTO settings VALUES (?,?)',(key,json.dumps(value)))
             interrupted = db.execute("SELECT id,execution_mode FROM orders WHERE status='running'").fetchall()
@@ -157,6 +160,7 @@ class Store:
         result = dict(row)
         result['items'] = json.loads(result['items'])
         result['issues'] = json.loads(result['issues'])
+        result['erp_draft'] = json.loads(result['erp_draft'])
         result['number'] = f"NX-{result['seq']:05d}"
         result['item_count'] = len(result['items'])
         result['units'] = sum(i['qty'] for i in result['items'])
@@ -436,7 +440,7 @@ class Store:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute("SELECT id FROM orders WHERE status='queued' ORDER BY updated_at, seq LIMIT 1").fetchone()
             if not row: return None
-            db.execute("UPDATE orders SET status='running',attempts=attempts+1,submission_started=0,stage='Iniciando',updated_at=? WHERE id=?",(now(),row['id']))
+            db.execute("UPDATE orders SET status='running',attempts=attempts+1,submission_started=0,erp_draft='null',stage='Iniciando',updated_at=? WHERE id=?",(now(),row['id']))
             id_=row['id']
         return self.order(id_)
 
@@ -445,12 +449,13 @@ class Store:
             db.execute('UPDATE orders SET stage=?,submission_started=MAX(submission_started,?),updated_at=? WHERE id=?',(message,int(submission),now(),id_))
             self.event(db,id_,'info',message)
 
-    def finish(self,id_,status,message,external_ref=''):
+    def finish(self,id_,status,message,external_ref='', *, draft=None):
         with self.db() as db:
             row=db.execute('SELECT execution_mode FROM orders WHERE id=?',(id_,)).fetchone()
             if status=='confirmed' and (not external_ref or row['execution_mode']!='selenium'):
                 raise ValueError('Conclusão real exige referência do ERP e execução Selenium.')
-            db.execute('UPDATE orders SET status=?,stage=?,external_ref=?,updated_at=? WHERE id=?',(status,message,external_ref,now(),id_))
+            db.execute('UPDATE orders SET status=?,stage=?,external_ref=?,erp_draft=?,updated_at=? WHERE id=?',
+                       (status,message,external_ref,json.dumps(draft,ensure_ascii=False),now(),id_))
             self.event(db,id_,'success' if status in ['simulated','confirmed'] else 'warning',message)
 
     def cancel(self,id_):
@@ -463,15 +468,25 @@ class Store:
                 raise Conflict('Somente pedidos ainda não enviados podem ser cancelados.')
             self.event(db,id_,'info','Cancelado antes do envio.')
 
-    def reconcile(self,id_,cnpj):
+    def reconcile(self,id_,cnpj,external_ref=None):
         with self.lock,self.db() as db:
             row=db.execute('SELECT * FROM orders WHERE id=?',(id_,)).fetchone()
             if not row or row['status']!='review' or row['execution_mode']!='selenium':
                 raise Conflict('A conferência manual só se aplica a envios reais inconclusivos.')
             if not valid_cnpj(row['cnpj']) or digits(cnpj) != digits(row['cnpj']):
                 raise ValueError('O CNPJ da conferência deve corresponder ao CNPJ válido deste pedido.')
-            db.execute("UPDATE orders SET status='confirmed',stage='Conferido manualmente no ERP',updated_at=? WHERE id=?",(now(),id_))
-            self.event(db,id_,'success','Pedido conferido manualmente no ERP pelo CNPJ do cliente.')
+            reference=clean(external_ref)
+            pattern=r'[A-Za-z0-9][A-Za-z0-9._/-]{0,39}' if row['external_ref'] else r'[0-9]{3,12}'
+            if not re.fullmatch(pattern,reference):
+                raise ValueError('Informe o número do pedido localizado no Protheus.')
+            draft=json.loads(row['erp_draft']) or {}
+            expected=row['external_ref'] or draft.get('reference')
+            if expected and reference!=expected:
+                raise ValueError('O número informado é diferente do número registrado para este pedido.')
+            message=('Envio parcial conferido manualmente no Protheus.' if draft.get('omitted')
+                     else 'Envio conferido manualmente no Protheus.')
+            db.execute("UPDATE orders SET status='confirmed',stage=?,external_ref=?,updated_at=? WHERE id=?",(message,reference,now(),id_))
+            self.event(db,id_,'success',f'{message} Pedido {reference}.')
 
     def snapshot(self):
         orders=self.orders()

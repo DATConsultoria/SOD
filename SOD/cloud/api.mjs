@@ -1,5 +1,5 @@
 import {collection, doc, getDocFromServer, getDocsFromServer, limit, onSnapshot, orderBy, query, runTransaction, serverTimestamp, startAfter, where} from 'firebase/firestore';
-import {addEvent, barcodeDigits, clean, csvReport, defaultPayotBonusType, digest, digits, editable, generatedPayotTester, headFields, identifyBarcodeTesters, importMetadata, now, prepareOrders, quantity, settingsDefaults, today, validCnpj, validCode, validate} from './business.mjs';
+import {addEvent, barcodeDigits, clean, csvReport, defaultPayotBonusType, digest, digits, editable, generatedPayotTester, headFields, identifyBarcodeTesters, importMetadata, now, orderErpDraft, prepareOrders, quantity, settingsDefaults, today, validCnpj, validCode, validate} from './business.mjs';
 import {parseFile,analyzeCompanyFile} from './spreadsheet.mjs';
 import {listCompanies,saveCompany,selectedCompany,bindCompany} from './empresas.mjs';
 import {organizationRef, saveOrganizationRecord} from './organizacao.mjs';
@@ -132,7 +132,9 @@ export class CloudApi {
 
   displayOrder(order) {
     if (isBrBrand(order.supplier)) return {...order,status:displayStatus(order.status)};
-    return hasLegacyCustomerIssue(order) ? this.validateOrder(order) : order;
+    if (hasLegacyCustomerIssue(order)) order = this.validateOrder(order);
+    const draft = orderErpDraft(order);
+    return draft ? {...order,erp_draft:draft} : order;
   }
 
   start(onChange = () => {}) {
@@ -765,9 +767,16 @@ export class CloudApi {
         const matches = byCnpj ? digits(data.cnpj) === digits(order.cnpj)
           : validCode(order.client_code) && clean(data.client_code).toUpperCase() === order.client_code.toUpperCase();
         if (!matches) throw Error(byCnpj ? 'Confira o CNPJ deste pedido.' : 'Confira o código do cliente deste pedido.');
-        return addEvent({...order, status:'confirmed', stage:'Conferido manualmente no ERP.'},
-          byCnpj ? 'Pedido conferido manualmente no ERP pelo CNPJ do cliente.'
-            : 'Pedido conferido manualmente no ERP pelo código do cliente.', 'success');
+        const reference = clean(data.external_ref);
+        const draft = orderErpDraft(order);
+        const expected = order.external_ref || draft?.reference;
+        const validReference = order.external_ref ? /^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$/ : /^[0-9]{3,12}$/;
+        if (!validReference.test(reference)) throw Error('Informe o número do pedido localizado no Protheus.');
+        if (expected && reference !== expected) throw Error('O número informado é diferente do número registrado para este pedido.');
+        const message = draft?.omitted?.length ? 'Envio parcial conferido manualmente no Protheus.'
+          : 'Envio conferido manualmente no Protheus.';
+        return addEvent({...order, status:'confirmed', external_ref:reference, stage:message},
+          `${message} Pedido ${reference}.`, 'success');
       }
       if (method !== 'PATCH' || !editable.has(order.status)) throw Error('Este pedido não pode ser alterado agora.');
       if (action === 'items') {

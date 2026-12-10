@@ -84,7 +84,9 @@ class Application:
             if method=='PATCH' and len(parts)==3:return store.update_order(id_,payload)
             if method=='PATCH' and len(parts)==5 and parts[3]=='items':return store.update_item(id_,parts[4],payload)
             if method=='POST' and len(parts)==4 and parts[3]=='cancel':store.cancel(id_);return {'ok':True}
-            if method=='POST' and len(parts)==4 and parts[3]=='reconcile':store.reconcile(id_,payload.get('cnpj'));return {'ok':True}
+            if method=='POST' and len(parts)==4 and parts[3]=='reconcile':
+                store.reconcile(id_,payload.get('cnpj'),payload.get('external_ref'))
+                return {'ok':True}
         raise LookupError('Recurso não encontrado.')
 
 

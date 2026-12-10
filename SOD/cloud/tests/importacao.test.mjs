@@ -12,6 +12,41 @@ test('reconhece Qt. Pedida e mantém a sequência dos produtos', () => {
   assert.deepEqual(parsed.items.map(({target_code,sale_qty}) => [target_code,sale_qty]), [['5702',6],['48613',12]]);
 });
 
+test('Payot recupera códigos fora da coluna e lê a referência alternativa do mesmo pedido', () => {
+  const headers = ['Pedido','Cliente / Empresa','Produto','QTD VD','Código Payot','Descrição na Tabela Payot',
+    'Código de origem','EAN','Referência do pedido','QTD BNF'];
+  const rows = [
+    [912102,'Loja teste','Chocolate',0,49805,'',871895,'7896609551363','912102',9],
+    [null,'Loja teste','Canela',0,null,'049802',871896,'7896609551370','912102',9],
+    [912102,'Loja teste','Produto sem código',0,null,'',771204,'7896609549766','912102',6]
+  ];
+  const profile = {fornecedor:'PAYOT',colunas:{descricao:'Descrição',codigo_erp:'Código ERP',quantidade:'Quantidade'}};
+  const parsed = parseRows([headers,...rows],{},'pedido.csv',profile);
+  assert.deepEqual(parsed.items.map(i=>[i.target_code,i.sale_qty,i.bonus_qty]),[['49805',0,9],['049802',0,9],['',0,6]]);
+  assert.equal(parsed.items[1].dados_origem.codigo_payot_recuperado_de,'F3');
+  assert.equal(parsed.order_groups[0].reference,'912102');
+  assert.deepEqual(parsed.order_groups[0].rows,[2,3,4]);
+  const [order] = prepareOrders(parsed,{...metadata,supplier:'PAYOT',modalities:['bonus']},'pedido.csv');
+  const checked = validate(order,{...settingsDefaults,bonus_enabled:true},[]);
+  assert.deepEqual(checked.items.map(i=>[i.target_code,i.qty]),[['49805',9],['049802',9],['',6]]);
+});
+
+test('Payot mantém quantidade, código explícito e divergências com mais de um código deslocado', () => {
+  const parsed = parseRows([
+    ['Produto','QTD VD','','Código Payot','Descrição na Tabela Payot','Conferência Payot','Código de origem','EAN'],
+    ['Código explícito',5,'49382','49805','49001','',871895,'7896609551363'],
+    ['Código ambíguo',4,'49802',null,49001,'',871896,'7896609551370'],
+    ['Pendência do catálogo',3,'49802',null,'','Pendente — EAN não encontrado',871896,'7896609549766'],
+    ['Somente quantidade e origem',49802,'',null,'','',771204,'7896609551271']
+  ],{},'pedido.csv',{fornecedor:'PAYOT'});
+  assert.equal(parsed.items[0].target_code,'49805');
+  assert.equal(parsed.items[1].target_code,'');
+  assert.match(parsed.items[1].input_errors[0],/mais de um código Payot/);
+  assert.equal(parsed.items[2].target_code,'');
+  assert.equal(parsed.items[2].pendencia_catalogo_payot,'EAN não encontrado');
+  assert.deepEqual([parsed.items[3].target_code,parsed.items[3].sale_qty],['',49802]);
+});
+
 test('Payot deriva provadores de uma planilha comum e separa as quantidades da venda', () => {
   const parsed = parseRows([
     ['Descrição','Código Payot','EAN','QTD VD'],
@@ -510,9 +545,15 @@ test('planilha sem CNPJ usa o código do cliente e requer um Piloto compatível'
   assert.notEqual(other.ids[0],id);
   records.set('orders/'+id,{...records.get('orders/'+id),status:'review',external_ref:'000321'});
   await assert.rejects(admin.dispatch('orders/'+id+'/reconcile','POST',{client_code:'123'}),/código do cliente/);
-  await admin.dispatch('orders/'+id+'/reconcile','POST',{client_code:'000123'});
+  await assert.rejects(admin.dispatch('orders/'+id+'/reconcile','POST',{client_code:'000123'}),/número do pedido/);
+  await assert.rejects(admin.dispatch('orders/'+id+'/reconcile','POST',{client_code:'000123',external_ref:'321'}),/diferente/);
+  records.set('orders/'+id,{...records.get('orders/'+id),external_ref:'',
+    events:[{erp_draft:{attempt:0,reference:'000321',item_count:1,units:5,omitted:[{position:2,code:'777'}]}}]});
+  await assert.rejects(admin.dispatch('orders/'+id+'/reconcile','POST',{client_code:'000123',external_ref:'000322'}),/diferente/);
+  await admin.dispatch('orders/'+id+'/reconcile','POST',{client_code:'000123',external_ref:'000321'});
   assert.equal(records.get('orders/'+id).status,'confirmed');
   assert.equal(records.get('orders/'+id).external_ref,'000321');
+  assert.match(records.get('orders/'+id).stage,/Envio parcial/);
 });
 
 test('CNPJ da planilha é ignorado e o CNPJ digitado seleciona o cadastro do cliente', () => {

@@ -48,12 +48,16 @@ export function selectedCompany(settings,id) {
   return company;
 }
 
-export function profileMapping(headers,columns={},profile={}) {
+export function profileMapping(headers,columns={},profile={},equivalentHeaders={}) {
   const result = {...columns};
   for(const [name,value] of Object.entries(profile.colunas||{})) {
     const field = fields[name];
     if(!field||field in result||!value)continue;
-    const matches = headers.flatMap((header,index)=>normal(header)===normal(value)?[index]:[]);
+    let matches = headers.flatMap((header,index)=>normal(header)===normal(value)?[index]:[]);
+    const equivalents = equivalentHeaders[field];
+    if (!matches.length && equivalents?.includes(normal(value))) {
+      matches = headers.flatMap((header,index)=>equivalents.includes(normal(header))?[index]:[]);
+    }
     if(matches.length!==1) {
       const error = Error(matches.length ? `A coluna “${value}” está repetida. Confira as colunas deste arquivo.` : `A coluna “${value}” configurada para ${profile.nome||'a empresa'} não foi encontrada. Confira o perfil ou ajuste as colunas deste arquivo.`);
       error.details={headers,mapping:result};throw error;

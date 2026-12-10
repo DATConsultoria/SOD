@@ -1364,6 +1364,11 @@ function updateAccessPanel(){
   if(!list)return;
   const rows=accessRows();
   if(list.innerHTML!==rows)list.innerHTML=rows;
+  const requests=$('#access-request-list');
+  if(requests){
+    const pending=accessRequestRows();
+    if(requests.innerHTML!==pending)requests.innerHTML=pending;
+  }
   const {used,limit,full}=accessCapacity();
   const usage=$('#access-usage');
   const summary=`${formatCount(used)} de ${formatCount(limit)} vagas ocupadas`;
@@ -1379,8 +1384,27 @@ function accessRows(){
   if(!accesses.length)return '<p class="subtext">Nenhum acesso de equipe cadastrado.</p>';
   return `<ul class="workspace-access-list">${accesses.map(access=>`<li>
     <div><strong>${esc(access.id)}</strong><small>${esc(accessLabels[access.perfil])} · ${access.usuario_id?'Vinculado':'Aguardando primeiro acesso'}</small></div>
-    <div class="actions"><button type="button" class="btn btn-small" data-action="edit-access" data-email="${esc(access.id)}">Editar</button>
-    <button type="button" class="btn btn-small" data-action="revoke-access" data-email="${esc(access.id)}">Revogar</button></div>
+    ${access.perfil!=='administrador'||state.data.acl.titular?`<div class="actions"><button type="button" class="btn btn-small" data-action="edit-access" data-email="${esc(access.id)}">Editar</button>
+    <button type="button" class="btn btn-small" data-action="revoke-access" data-email="${esc(access.id)}">Revogar</button></div>`:''}
+  </li>`).join('')}</ul>`;
+}
+
+function accessRequestRows(){
+  if(state.data.acl.erro_solicitacoes)return '<p class="subtext" role="status">Não foi possível carregar as solicitações de acesso.</p>';
+  const requests=state.data.acl.solicitacoes||[];
+  if(!requests.length)return '<p class="subtext">Nenhuma solicitação pendente.</p>';
+  const {full}=accessCapacity();
+  return `<ul class="workspace-access-list">${requests.map(request=>`<li>
+    <div><strong>${esc(request.email)}</strong><small>E-mail verificado</small></div>
+    <form class="actions" data-access-request="${esc(request.id)}">
+      <select name="perfil" aria-label="Perfil para ${esc(request.email)}">
+        <option value="operador">Operador</option>
+        <option value="consulta">Consulta</option>
+        <option value="piloto">Piloto</option>
+      </select>
+      <button type="submit" name="decisao" value="recusar" class="btn btn-small">Recusar</button>
+      <button type="submit" name="decisao" value="aprovar" class="btn btn-primary btn-small" ${full?'disabled':''}>Aprovar</button>
+    </form>
   </li>`).join('')}</ul>`;
 }
 
@@ -1392,7 +1416,7 @@ function accessPanel(){
   return `<section class="panel team-access" aria-labelledby="access-heading">
     ${settingsSectionHeader('Acessos da equipe','access-heading','shield',usage)}
     <div class="executor-body">
-      <p>Adicione o e-mail da pessoa antes de compartilhar o link da empresa.</p>
+      <p>Compartilhe o código da empresa para receber solicitações ou adicione um e-mail para convidar a pessoa.</p>
       <div class="actions settings-team-actions">
         <button type="button" id="add-team-member" class="btn btn-primary btn-small" data-action="edit-access" aria-controls="access-editor" aria-expanded="false" ${full?'disabled':''}>${icon('plus')}Adicionar acesso</button>
         <button type="button" class="btn btn-small" data-action="copy-invite">Copiar link da empresa</button>
@@ -1402,6 +1426,10 @@ function accessPanel(){
         <section id="access-editor" class="access-editor" aria-labelledby="access-editor-title" hidden></section>
         <div id="member-list">${accessRows()}</div>
       </div>
+      <section class="gap-top" aria-labelledby="access-requests-title">
+        <h3 id="access-requests-title" class="section-title">Solicitações de acesso</h3>
+        <div id="access-request-list">${accessRequestRows()}</div>
+      </section>
     </div></section>`;
 }
 
@@ -1427,6 +1455,7 @@ function organizationPanel(){
 function memberPanel(email=''){
   const access=state.data.acl.acessos.find(row=>row.id===email);
   if(email&&!access)return toast('Acesso não encontrado.',true);
+  if(access?.perfil==='administrador'&&!state.data.acl.titular)return toast('Somente o titular da empresa pode alterar este acesso.',true);
   if(!access&&accessCapacity().full)return toast('Limite de acessos atingido.',true);
   const profiles=[['operador','Operador · importar, corrigir e enviar pedidos'],['administrador','Administrador · acesso completo e uso do robô'],['consulta','Consulta · acompanhar pedidos e cadastros'],['piloto','Piloto · processar a fila no computador da empresa']];
   openAccessEditor(access?'Editar acesso':'Adicionar acesso',`<form id="member-form">
@@ -1434,7 +1463,7 @@ function memberPanel(email=''){
     <div class="form-grid">
     ${field('E-mail','email',email,'email',access?'required readonly':'required maxlength="254"')}
     <div class="field"><label for="perfil">Perfil de acesso</label><select id="perfil" name="perfil" required>
-    ${profiles.map(([name,label])=>`<option value="${name}" ${access?.perfil===name?'selected':''}>${label}</option>`).join('')}</select></div>
+    ${profiles.filter(([name])=>name!=='administrador'||state.data.acl.titular).map(([name,label])=>`<option value="${name}" ${access?.perfil===name?'selected':''}>${label}</option>`).join('')}</select></div>
     </div><div class="error-text" role="alert"></div>
     <div class="actions gap-top"><button type="button" class="btn btn-small" data-action="close-access-editor">Cancelar</button>
     <button class="btn btn-primary btn-small" type="submit">Salvar acesso</button></div>
@@ -1880,6 +1909,24 @@ document.addEventListener('submit',async event=>{
   const form=event.target;
   if(form.id==='access-form')return;
   event.preventDefault();
+  if(form.dataset.accessRequest){
+    const revision=workspaceRevision;
+    const button=event.submitter;
+    if(!button||form.dataset.submitting)return;
+    const decisao=button.value;
+    form.dataset.submitting='true';
+    button.disabled=true;
+    try{
+      await api('access-request','POST',{uid:form.dataset.accessRequest,decisao,perfil:form.elements.perfil.value});
+      if(revision===workspaceRevision)toast(decisao==='aprovar'?'Acesso aprovado.':'Solicitação recusada.');
+    }catch(error){
+      if(revision===workspaceRevision)toast(error.message,true);
+    }finally{
+      delete form.dataset.submitting;
+      if(button.isConnected)button.disabled=decisao==='aprovar'&&accessCapacity().full;
+    }
+    return;
+  }
   if(form.id==='pdf-transform-form'){await transformPdfFile(form);return;}
   if(form.id==='payot-catalog-form'){await submitPayotCatalog(form,event.submitter);return;}
   if(form.id==='company-form'){await saveCompanyForm(form);return;}

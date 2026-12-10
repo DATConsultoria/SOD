@@ -14,7 +14,7 @@ service cloud.firestore {
     }
 
     function administra(empresa) {
-      return (titularVerificado(empresa) && empresaAtiva(empresa)) || autorizado(empresa, ['administrador']);
+      return autorizado(empresa, ['administrador']);
     }
 
     function emailVerificado(email) {
@@ -29,8 +29,9 @@ service cloud.firestore {
     }
 
     function autorizado(empresa, permissoes) {
-      return contaVerificada() && request.auth.token.email is string && temAcesso(empresa, permissoes)
-        && empresaAtiva(empresa) && emailAtualDoCadastro(request.auth.uid);
+      return contaVerificada() && request.auth.token.email is string && empresaAtiva(empresa)
+        && emailAtualDoCadastro(request.auth.uid)
+        && ((request.auth.uid == empresa && 'administrador' in permissoes) || temAcesso(empresa, permissoes));
     }
 
     function podeAlterarCadastro(empresa) {
@@ -69,6 +70,48 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly(['empresa'])
         && titularVerificado(request.resource.data.empresa)
         && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/empresa/cadastro).data.codigo == codigo;
+    }
+
+    function empresaDoCodigo(codigo) {
+      return get(/databases/$(database)/documents/codigos_empresa/$(codigo)).data.empresa;
+    }
+
+    function codigoVinculado(codigo, empresa) {
+      let cadastro = get(/databases/$(database)/documents/users/$(empresa)/empresa/cadastro).data;
+      return cadastro.codigo == codigo && cadastro.get('nome_chave', '') != '';
+    }
+
+    match /codigos_empresa/{codigo}/solicitacoes/{usuario} {
+      function solicitante() {
+        return contaVerificada() && request.auth.uid == usuario
+          && emailAtualDoCadastro(usuario)
+          && (resource == null || emailVerificado(resource.data.email));
+      }
+
+      function decideSolicitacao(empresa) {
+        let dados = request.resource.data;
+        let vinculo = /databases/$(database)/documents/users/$(empresa)/acessos/$(resource.data.email);
+        return resource.data.status == 'pendente'
+          && dados.diff(resource.data).affectedKeys().hasOnly(['status', 'decidida_em', 'decidida_por'])
+          && dados.decidida_em == request.time && dados.decidida_por == request.auth.uid
+          && (dados.status == 'recusada' || (dados.status == 'aprovada' && !exists(vinculo)
+            && getAfter(vinculo).data.usuario_id == usuario
+            && getAfter(vinculo).data.perfil in ['operador', 'consulta', 'piloto']));
+      }
+
+      allow get: if solicitante() || (contaVerificada() && administra(empresaDoCodigo(codigo))
+        && codigoVinculado(codigo, empresaDoCodigo(codigo)));
+      allow list: if contaVerificada() && administra(empresaDoCodigo(codigo))
+        && codigoVinculado(codigo, empresaDoCodigo(codigo));
+      allow create: if solicitante() && codigoNumerico(codigo)
+        && request.resource.data.keys().hasOnly(['email', 'status', 'criada_em'])
+        && emailVerificado(request.resource.data.email)
+        && request.resource.data.email.size() <= 254
+        && request.resource.data.email.matches('[^/@\\s]+@[^/@\\s]+[.][^/@\\s]+')
+        && request.resource.data.status == 'pendente' && request.resource.data.criada_em == request.time
+        && codigoVinculado(codigo, empresaDoCodigo(codigo));
+      allow update: if contaVerificada() && administra(empresaDoCodigo(codigo))
+        && codigoVinculado(codigo, empresaDoCodigo(codigo)) && decideSolicitacao(empresaDoCodigo(codigo));
     }
 
     // Keep the same spelling rules in organizacao.mjs.
@@ -140,7 +183,8 @@ service cloud.firestore {
     function acessoValido() {
       let dados = request.resource.data;
       return dados.keys().hasOnly(['perfil', 'usuario_id'])
-        && dados.perfil in ['administrador', 'operador', 'consulta', 'piloto'] && dados.usuario_id is string;
+        && dados.perfil in ['administrador', 'operador', 'consulta', 'piloto']
+        && dados.usuario_id is string && dados.usuario_id.size() <= 128;
     }
 
     function totalAcessos(empresa) {
@@ -154,21 +198,36 @@ service cloud.firestore {
         && proximo.email == email && proximo.acao == acao;
     }
 
+    function solicitacaoAprovada(empresa, email) {
+      let dados = request.resource.data;
+      let codigo = get(/databases/$(database)/documents/users/$(empresa)/empresa/cadastro).data.codigo;
+      let solicitacao = /databases/$(database)/documents/codigos_empresa/$(codigo)/solicitacoes/$(dados.usuario_id);
+      let anterior = get(solicitacao).data;
+      let proximo = getAfter(solicitacao).data;
+      return dados.perfil in ['operador', 'consulta', 'piloto'] && anterior.email == email
+        && anterior.status == 'pendente' && proximo.status == 'aprovada'
+        && proximo.decidida_por == request.auth.uid && proximo.decidida_em == request.time;
+    }
+
     match /users/{empresa}/acessos/{email} {
       allow get: if administra(empresa) || (emailVerificado(email) && emailAtualDoCadastro(request.auth.uid));
       allow list: if administra(empresa);
       allow create: if administra(empresa) && email == email.lower()
-        && email.matches('[^/@ ]+@[^/@ ]+[.][^/@ ]+')
-        && acessoValido() && request.resource.data.usuario_id == ''
+        && email.size() <= 254 && email.matches('[^/@\\s]+@[^/@\\s]+[.][^/@\\s]+')
+        && acessoValido() && (request.resource.data.usuario_id == '' || solicitacaoAprovada(empresa, email))
+        && (request.resource.data.perfil != 'administrador' || titularAutenticado(empresa))
         && ajustaVaga(empresa, email, 1, 'adicionar');
       allow update: if acessoValido() && (
-        (administra(empresa) && request.resource.data.usuario_id == resource.data.usuario_id)
+        (administra(empresa) && request.resource.data.usuario_id == resource.data.usuario_id
+          && (titularAutenticado(empresa)
+            || (resource.data.perfil != 'administrador' && request.resource.data.perfil != 'administrador')))
         || (emailVerificado(email) && resource.data.usuario_id == ''
-          && emailAtualDoCadastro(request.auth.uid)
+          && empresaAtiva(empresa) && emailAtualDoCadastro(request.auth.uid)
           && request.resource.data.usuario_id == request.auth.uid
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usuario_id']))
       );
-      allow delete: if administra(empresa) && ajustaVaga(empresa, email, -1, 'revogar');
+      allow delete: if administra(empresa) && ajustaVaga(empresa, email, -1, 'revogar')
+        && (resource.data.perfil != 'administrador' || titularAutenticado(empresa));
     }
 
     match /users/{empresa}/config/convites {

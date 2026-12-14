@@ -451,7 +451,22 @@ function openPdfTransform(){
     <p id="pdf-transform-status" class="subtext gap-top" role="status" aria-live="polite"></p>
     <div id="pdf-transform-results"></div>
   </div>`,'',true);
-  updatePdfTransformForm($('#pdf-transform-form'));
+  const form=$('#pdf-transform-form');
+  const input=form.querySelector('#pdf-catalog-file');
+  let previousFile;
+  input.addEventListener('click',()=>{
+    // Permite escolher o mesmo caminho após salvar a nova versão do XLSX.
+    previousFile=input.files[0];
+    input.value='';
+  });
+  input.addEventListener('cancel',()=>{
+    if(!previousFile)return;
+    const selection=new DataTransfer();
+    selection.items.add(previousFile);
+    input.files=selection.files;
+    previousFile=undefined;
+  });
+  updatePdfTransformForm(form);
 }
 function updatePdfTransformForm(form){
   const payot=form.elements.mode.value==='payot';

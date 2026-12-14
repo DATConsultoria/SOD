@@ -439,7 +439,7 @@ function openPdfTransform(){
       <fieldset class="pdf-transform-fields">
         <div class="field"><label for="pdf-transform-mode">Conferência dos produtos</label>
           <select id="pdf-transform-mode" name="mode"><option value="payot">Catálogo Payot</option><option value="other">Outro fornecedor</option></select></div>
-        <div class="field" id="pdf-catalog-field"><label for="pdf-catalog-file">Planilha de catálogo Payot (.xlsx)</label>
+        <div class="field" id="pdf-catalog-field"><label for="pdf-catalog-file">Planilha atual do catálogo Payot (.xlsx)</label>
           <input id="pdf-catalog-file" type="file" accept=".xlsx" aria-describedby="pdf-catalog-hint">
           <small id="pdf-catalog-hint" class="muted"></small></div>
         <div class="field"><label for="pdf-transform-file">PDF de pedidos</label>
@@ -462,8 +462,8 @@ function updatePdfTransformForm(form){
   input.disabled=!payot;
   input.required=payot&&!saved;
   form.querySelector('#pdf-catalog-hint').textContent=saved
-    ? 'O SOD usa o catálogo da empresa. Você também pode anexar a planilha que deseja conferir.'
-    : 'Anexe a planilha Payot que contém o código do produto, o EAN e a descrição.';
+    ? 'Anexe a versão atualizada para usá-la nesta conferência. Sem anexo, o SOD usa o catálogo da empresa.'
+    : 'Anexe a versão atualizada com o código do produto, o EAN e a descrição.';
   pdfOrders=[];
   $('#pdf-transform-status').textContent='';
   $('#pdf-transform-results').replaceChildren();
@@ -476,6 +476,7 @@ async function transformPdfFile(form){
   const catalogFile=payot?form.querySelector('#pdf-catalog-file').files[0]:null;
   const homologacao=form.elements.homologacao.checked;
   const products=state.data.products||[];
+  form.dataset.comparisonStarted='true';
   pdfOrders=[];
   results.replaceChildren();
   if(!converter){status.textContent='O conversor não carregou. Atualize o painel e tente novamente.';return;}
@@ -496,7 +497,8 @@ async function transformPdfFile(form){
     const uniqueIssues=new Map(pending.map(item=>[`${item.ean} ${item.payotIssue}`,item]));
     const bonusCount=orders.filter(order=>order.modality==='bonus').length;
     status.textContent=`${homologacao?'Homologação · ':''}${orders.length} ${orders.length===1?'pedido identificado':'pedidos identificados'} · ${orders.length-bonusCount} de venda · ${bonusCount} de bonificação · ${items.length} produtos${payot?` · ${items.length-pending.length} conferidos · ${pending.length} pendentes`:''}.`;
-    results.innerHTML=`${pending.length?`<details class="notice info"><summary>Ver divergências do catálogo</summary>
+    results.innerHTML=`${payot?`<p class="subtext gap-top">Catálogo usado · ${esc(catalogFile?.name||'cadastro da empresa')}</p>`:''}
+      ${pending.length?`<details class="notice info"><summary>Ver divergências do catálogo</summary>
       <p>Os itens pendentes ficam com o Código Payot em branco. Corrija o catálogo e gere as planilhas novamente.</p>
       <ul>${[...uniqueIssues.values()].map(item=>`<li><strong>${esc(item.description)}</strong> (${esc(item.ean)})<br>${esc(item.payotIssue)}</li>`).join('')}</ul></details>`:''}
       ${homologacao?'<p class="notice info gap-top">Confira os pedidos e os itens abaixo. Marque a conferência para liberar as planilhas. Esta etapa funciona no navegador, sem enviar pedidos à fila.</p><label class="check-option"><input type="checkbox" id="pdf-homologacao-confirmada">Conferi os tipos e as quantidades</label>':''}
@@ -1885,7 +1887,14 @@ document.addEventListener('change',async event=>{
     if(!client)cnpj.focus();
     return;
   }
-  if(el.form?.id==='pdf-transform-form'){updatePdfTransformForm(el.form);return;}
+  if(el.form?.id==='pdf-transform-form'){
+    const form=el.form;
+    updatePdfTransformForm(form);
+    if(el.id==='pdf-catalog-file' && el.files.length && form.dataset.comparisonStarted==='true'){
+      void transformPdfFile(form);
+    }
+    return;
+  }
   if(el.id==='company-example'){await configureCompanyFile(el.files[0]);return;}
   if(el.matches('[data-origin-choice]')){
     el.closest('.source-items').querySelector('tbody').innerHTML=sourceFieldRows(JSON.parse(el.value));

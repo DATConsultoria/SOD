@@ -2116,7 +2116,13 @@ class SeleniumExecutor:
                 stage('Cliente e loja confirmados pelo código no Protheus.')
                 return
             search_for('cnpj',cnpj)
-            rows=result('cnpj',WebDriverWait(driver,12,ignored_exceptions=(StaleElementReferenceException,)) if code else wait)
+            retry_payot_tester=payot_remittance and order['modality']=='tester' and not code
+            short_wait=WebDriverWait(driver,12,ignored_exceptions=(StaleElementReferenceException,))
+            rows=result('cnpj',short_wait if code or retry_payot_tester else wait)
+            if not rows and retry_payot_tester:
+                stage('Repetindo a consulta do mesmo CNPJ para o pedido de provador Payot.')
+                search_for('cnpj',cnpj)
+                rows=result('cnpj',wait)
             positions=[index for index,row in enumerate(rows) if row['code'].upper()==code] if code else list(range(len(rows)))
             if not code and not positions:
                 raise OrderDataError('O CNPJ do pedido não apareceu na consulta de clientes do Protheus.')

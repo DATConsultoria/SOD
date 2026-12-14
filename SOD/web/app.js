@@ -433,8 +433,8 @@ let pdfOrders=[];
 function openPdfTransform(){
   closePanel({all:true,restore:false});
   pdfOrders=[];
-  openPanel('Transformar PDF em planilhas',`<div class="import-section">
-    <p>Converta pedidos de venda ou bonificação no modelo Mundo dos Cosméticos.</p>
+  openPanel('Transformar pedidos em planilhas',`<div class="import-section">
+    <p>Use um PDF ou uma planilha de pedidos Payot para gerar um XLSX por pedido no modelo Mundo dos Cosméticos.</p>
     <form id="pdf-transform-form">
       <fieldset class="pdf-transform-fields">
         <div class="field"><label for="pdf-transform-mode">Conferência dos produtos</label>
@@ -442,10 +442,10 @@ function openPdfTransform(){
         <div class="field" id="pdf-catalog-field"><label for="pdf-catalog-file">Planilha atual do catálogo Payot (.xlsx)</label>
           <input id="pdf-catalog-file" type="file" accept=".xlsx" aria-describedby="pdf-catalog-hint">
           <small id="pdf-catalog-hint" class="muted"></small></div>
-        <div class="field"><label for="pdf-transform-file">PDF de pedidos</label>
-          <input id="pdf-transform-file" type="file" accept="application/pdf,.pdf" required></div>
+        <div class="field"><label for="pdf-transform-file">Arquivo de pedidos</label>
+          <input id="pdf-transform-file" type="file" accept="application/pdf,.pdf,.xlsx" required></div>
         <label class="check-option"><input name="homologacao" type="checkbox" checked>Homologação · conferir antes de baixar</label>
-        <button class="btn btn-primary" type="submit">${icon('file')}Conferir PDF</button>
+        <button class="btn btn-primary" type="submit">${icon('file')}Conferir pedidos</button>
       </fieldset>
     </form>
     <p id="pdf-transform-status" class="subtext gap-top" role="status" aria-live="polite"></p>
@@ -470,7 +470,8 @@ function openPdfTransform(){
 }
 function updatePdfTransformForm(form){
   const payot=form.elements.mode.value==='payot';
-  form.querySelector('button[type="submit"]').textContent=form.elements.homologacao.checked?'Conferir PDF':'Gerar planilhas';
+  form.querySelector('button[type="submit"]').textContent=form.elements.homologacao.checked?'Conferir pedidos':'Gerar planilhas';
+  form.querySelector('#pdf-transform-file').accept=payot?'application/pdf,.pdf,.xlsx':'application/pdf,.pdf';
   const saved=window.sodPdfTransform?.savedPayotProducts(state.data.products||[]).length||0;
   const input=form.querySelector('#pdf-catalog-file');
   form.querySelector('#pdf-catalog-field').hidden=!payot;
@@ -488,6 +489,7 @@ async function transformPdfFile(form){
   if(!file)return;
   const converter=window.sodPdfTransform, status=$('#pdf-transform-status'),results=$('#pdf-transform-results');
   const payot=form.elements.mode.value==='payot';
+  const spreadsheet=/\.xlsx$/i.test(file.name);
   const catalogFile=payot?form.querySelector('#pdf-catalog-file').files[0]:null;
   const homologacao=form.elements.homologacao.checked;
   const products=state.data.products||[];
@@ -498,10 +500,12 @@ async function transformPdfFile(form){
   const fields=form.querySelector('fieldset');
   fields.disabled=true;
   try{
-    status.textContent=catalogFile?'Lendo o catálogo Payot…':'Lendo PDF…';
+    if(spreadsheet&&!payot)throw Error('Selecione Catálogo Payot para transformar uma planilha de pedidos.');
+    status.textContent=catalogFile?'Lendo o catálogo Payot…':spreadsheet?'Lendo a planilha de pedidos…':'Lendo PDF…';
     const catalog=catalogFile?await converter.readPayotCatalogFile(catalogFile):null;
     if(!form.isConnected)return;
     if(payot&&!catalog&&!converter.savedPayotProducts(products).length)throw Error('Anexe a planilha de catálogo Payot.');
+    if(spreadsheet)status.textContent='Lendo a planilha de pedidos…';
     const orders=await converter.convert(file,(page,total)=>{
       if(form.isConnected)status.textContent=`Lendo página ${page} de ${total}…`;
     });
@@ -509,7 +513,7 @@ async function transformPdfFile(form){
     pdfOrders=payot?converter.reconcilePayotOrders(orders,products,catalog):orders;
     const items=pdfOrders.flatMap(order=>order.items);
     const pending=items.filter(item=>item.payotIssue);
-    const uniqueIssues=new Map(pending.map(item=>[`${item.ean} ${item.payotIssue}`,item]));
+    const uniqueIssues=new Map(pending.map(item=>[JSON.stringify([item.ean,item.description,item.payotIssue]),item]));
     const bonusCount=orders.filter(order=>order.modality==='bonus').length;
     status.textContent=`${homologacao?'Homologação · ':''}${orders.length} ${orders.length===1?'pedido identificado':'pedidos identificados'} · ${orders.length-bonusCount} de venda · ${bonusCount} de bonificação · ${items.length} produtos${payot?` · ${items.length-pending.length} conferidos · ${pending.length} pendentes`:''}.`;
     results.innerHTML=`${payot?`<p class="subtext gap-top">Catálogo usado · ${esc(catalogFile?.name||'cadastro da empresa')}</p>`:''}
@@ -522,7 +526,8 @@ async function transformPdfFile(form){
         const count=order.items.filter(item=>item.payotIssue).length;
         const qty=order.items.reduce((sum,item)=>sum+item.qty,0);
         const mode=order.modality==='bonus'?'Bonificação':'Venda';
-        return `<li><div><strong>Pedido ${esc(order.reference)} · ${mode}</strong><span>${esc(order.client)} · ${formatCount(order.items.length)} produtos · ${formatCount(qty)} unidades${count?` · ${count} pendentes`:''}</span>
+        const customer=[order.client,order.destination].filter((value,i,values)=>value&&values.indexOf(value)===i).join(' · ');
+        return `<li><div><strong>Pedido ${esc(order.reference)} · ${mode}</strong><span>${esc(customer)} · ${formatCount(order.items.length)} produtos · ${formatCount(qty)} unidades${count?` · ${count} pendentes`:''}</span>
           ${homologacao?`<details><summary>Conferir itens</summary><ul class="pdf-item-review">${order.items.map(item=>`<li>${esc(item.description)} · EAN ${esc(item.ean)} · ${formatCount(item.qty)} un.${item.payotCode?` · Cód. Payot ${esc(item.payotCode)}`:''}</li>`).join('')}</ul></details>`:''}
           </div><button type="button" class="btn btn-small" data-action="download-pdf-order" data-index="${index}" aria-label="Baixar planilha do pedido ${esc(order.reference)}" ${homologacao?'disabled':''}>Baixar</button></li>`;
       }).join('')}</ul>`;
@@ -537,12 +542,12 @@ function downloadPdfResult(bytes,name,type){
   setTimeout(()=>URL.revokeObjectURL(url),60000);
 }
 async function downloadPdfOrder(index){
-  const order=pdfOrders[index];if(!order)throw Error('Selecione o PDF novamente.');
+  const order=pdfOrders[index];if(!order)throw Error('Selecione o arquivo de pedidos novamente.');
   const bytes=await window.sodPdfTransform.orderSpreadsheet(order);
   if(pdfOrders[index]===order&&$('#pdf-transform-form'))downloadPdfResult(bytes,window.sodPdfTransform.orderFilename(order),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
 }
 async function downloadAllPdfOrders(){
-  if(!pdfOrders.length)throw Error('Selecione o PDF novamente.');
+  if(!pdfOrders.length)throw Error('Selecione o arquivo de pedidos novamente.');
   const orders=pdfOrders,bytes=await window.sodPdfTransform.orderArchive(orders);
   if(pdfOrders===orders&&$('#pdf-transform-form'))downloadPdfResult(bytes,'pedidos-convertidos.zip','application/zip');
 }

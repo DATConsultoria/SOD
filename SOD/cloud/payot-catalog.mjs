@@ -105,7 +105,7 @@ export function savedPayotProducts(products) {
 }
 
 export function reconcilePayotOrders(orders, saved, catalog = null) {
-  const byEan = new Map(), eansByCode = new Map();
+  const byEan = new Map(), byCode = new Map(), byDescription = new Map();
   // A planilha selecionada representa o catálogo desta conferência.
   // Um produto retirado dela não deve voltar pelo cadastro anterior.
   for (const entry of catalog ? catalog.products : savedPayotProducts(saved)) {
@@ -114,15 +114,40 @@ export function reconcilePayotOrders(orders, saved, catalog = null) {
     const codes = byEan.get(ean) || new Map();
     codes.set(code, entry);
     byEan.set(ean, codes);
-    const eans = eansByCode.get(code) || new Set();
-    eans.add(ean);
-    eansByCode.set(code, eans);
+    const eans = byCode.get(code) || new Map();
+    eans.set(ean,entry);
+    byCode.set(code,eans);
+    const description = label(entry.description);
+    if (description) {
+      const matches = byDescription.get(description) || new Map();
+      matches.set(JSON.stringify([code,ean]),entry);
+      byDescription.set(description,matches);
+    }
   }
   const catalogIssues = new Map((catalog?.issues || []).map(issue => [issue.ean, issue.reason]));
   return orders.map(order => ({...order, payot: true, items:order.items.map(item => {
-    const {payotCode, payotDescription, payotIssue, ...source} = item;
+    const {payotCode, payotDescription, payotIssue, payotMatch, ...source} = item;
     const ean = barcodeDigits(item.ean);
     const codes = byEan.get(ean);
+    if (order.spreadsheet) {
+      const explicit = byCode.get(clean(payotCode).toUpperCase());
+      const named = byDescription.get(label(item.description));
+      const routes = [[explicit,'código'],[codes,'EAN'],[named,'nome']];
+      const [matches, method] = routes.find(([options]) => options?.size) || [];
+      let issue = catalogIssues.get(ean);
+      if (!issue && (matches?.size > 1 || codes?.size > 1 ||
+          explicit?.size === 1 && codes?.size === 1 && explicit.values().next().value !== codes.values().next().value)) {
+        issue = 'Os dados identificam mais de um produto no catálogo Payot.';
+      }
+      if (!issue && !matches) issue = 'Produto não encontrado pelo código, EAN ou nome no catálogo Payot.';
+      if (issue) return {...source,payotIssue:issue};
+      const match = matches.values().next().value;
+      if (byCode.get(match.normal_code.toUpperCase()).size !== 1) {
+        return {...source,payotIssue:'O código Payot está associado a mais de um EAN.'};
+      }
+      return {...source, ean:match.ean, ...(ean && ean !== match.ean ? {sourceEan:ean} : {}),
+        payotCode:match.normal_code,payotDescription:match.description || '',payotMatch:method};
+    }
     const match = codes?.values().next().value;
     let issue;
     if (!validEan13(ean)) issue = 'O código de barras do PDF não é um EAN-13 válido.';
@@ -130,7 +155,7 @@ export function reconcilePayotOrders(orders, saved, catalog = null) {
     else if (!match) issue = 'EAN não encontrado no catálogo Payot.';
     else if (codes.size > 1) {
       issue = 'O EAN tem mais de um código Payot no cadastro do SOD.';
-    } else if (eansByCode.get(match.normal_code.toUpperCase()).size !== 1) {
+    } else if (byCode.get(match.normal_code.toUpperCase()).size !== 1) {
       issue = 'O código Payot está associado a mais de um EAN.';
     }
     return issue ? {...source, payotIssue:issue} : {...source, payotCode:match.normal_code, payotDescription:match.description || ''};

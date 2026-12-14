@@ -124,11 +124,11 @@ function addBarcodeReferences(index, rows, mapping) {
 }
 
 // Número e nome delimitam os blocos. O CNPJ da planilha é apenas consultivo.
-function consecutiveOrders(body, headers, items, headerIndex) {
+function consecutiveOrders(body, headers, items, headerIndex, splitByDestination = false) {
   const keys = headers.map(normalized);
   const locate = names => keys.findIndex(key => names.includes(key));
-  const ref = locate(['pedido','numerodopedido','numeropedido']);
-  const customer = locate(['clienteempresa','cliente','nomedocliente']);
+  const ref = locate(['pedido','numerodopedido','numeropedido',...(splitByDestination?orderColumns.reference:[])]);
+  const customer = locate(['clienteempresa','cliente','nomedocliente',...(splitByDestination?['nomecliente','razaosocial','empresa']:[])]);
   const taxId = locate(['cnpjdocliente','cnpjcliente','cnpj']);
   if (ref < 0 || customer < 0) return [];
   const references = keys.flatMap((key,column) => ['referenciadopedido','referenciapedido'].includes(key)?[column]:[]);
@@ -137,26 +137,30 @@ function consecutiveOrders(body, headers, items, headerIndex) {
   const uf = locate(['uf','estado']);
   const date = locate(['data','datadopedido','datapedido']);
   const delivery = locate(['dataentrega','datadeentrega']);
+  const destinationColumn = locate(splitByDestination
+    ? [...orderColumns.destination,'loja','filial','lojaentrega'] : orderColumns.destination);
   const sourceRows = items.map(item => body[item.row - headerIndex - 2] || []);
   const distinct = read => new Set(sourceRows.map(row => normalized(read(row))).filter(Boolean)).size;
   const allIdentified = sourceRows.every(row => referenceAt(row) && clean(row[customer]));
   if (!allIdentified && distinct(referenceAt) <= 1 && distinct(row => row[customer]) <= 1) return [];
-  const groups = [], seen = new Set();
+  const groups = [], seen = new Map();
   for (const item of items) {
     const row = body[item.row - headerIndex - 2] || [];
     const reference = referenceAt(row), client_name = clean(row[customer]);
     const cnpj = clean(row[taxId]).replace(/\D/g,'');
     if (!reference || !client_name)
       throw Error(`Linha ${item.row}: informe o número do pedido e o nome do cliente para separar os pedidos.`);
-    const key = `${reference.toUpperCase()}\u0000${normalized(client_name)}`;
-    let group = groups.at(-1);
+    const explicitDestination=clean(row[destinationColumn]);
+    const key = JSON.stringify([reference.toUpperCase(),normalized(client_name),
+      ...(splitByDestination?[normalized(explicitDestination),cnpj]:[])]);
+    let group = splitByDestination ? seen.get(key) : groups.at(-1);
     if (!group || group.key !== key) {
       if (seen.has(key)) throw Error(`O pedido ${reference} do mesmo cliente aparece em blocos separados. Reúna as linhas antes de importar.`);
-      seen.add(key);
-      group = {key, reference, client_name, cnpj, destination:[city < 0 ? '' : clean(row[city]), uf < 0 ? '' : clean(row[uf])].filter(Boolean).join(' - '),
+      group = {key, reference, client_name, cnpj, destination:explicitDestination || [city < 0 ? '' : clean(row[city]), uf < 0 ? '' : clean(row[uf])].filter(Boolean).join(' - '),
         order_date: date < 0 ? '' : metadataValue('order_date',row[date]),
         delivery_date: delivery < 0 ? '' : metadataValue('delivery_date',row[delivery]), rows:[]};
       groups.push(group);
+      seen.set(key,group);
     } else if (delivery >= 0 && group.delivery_date !== metadataValue('delivery_date',row[delivery])) {
       throw Error(`Linha ${item.row}: a data de entrega mudou dentro do pedido ${reference}.`);
     }
@@ -165,7 +169,7 @@ function consecutiveOrders(body, headers, items, headerIndex) {
   return groups.map(({key,...group}) => group);
 }
 
-export function parseRows(rows, columns = {}, filename = '',profile={},referenceCodes=new Map()) {
+export function parseRows(rows, columns = {}, filename = '',profile={},referenceCodes=new Map(), {allowNameOnly=false}={}) {
   if (!rows.length) throw Error('O arquivo está vazio.');
   if (rows.length > limitRows || rows.some(row => row.length > 100)) throw Error('Limite de 1.000 produtos e 100 colunas.');
   const index = profile.linha_cabecalho ? profile.linha_cabecalho-1 : Math.max(0,findHeader(rows,profile));
@@ -204,7 +208,8 @@ export function parseRows(rows, columns = {}, filename = '',profile={},reference
     });
     if (candidates.length === 1) mapping.target_code = candidates[0];
   }
-  if (!('sale_qty' in mapping) || !('target_code' in mapping || 'ean' in mapping || 'description' in mapping && 'source_code' in mapping)) {
+  if (!('sale_qty' in mapping) || !('target_code' in mapping || 'ean' in mapping ||
+    'description' in mapping && (allowNameOnly || 'source_code' in mapping))) {
     const error = Error('Identifique a quantidade e o código do produto no ERP, o código de barras ou o código de origem com descrição.');
     error.details = {headers, mapping};
     throw error;
@@ -285,7 +290,7 @@ export function parseRows(rows, columns = {}, filename = '',profile={},reference
     : 'Nenhum produto encontrado na planilha.');
   if (items.length > 1000) throw Error('Limite de 1.000 produtos por arquivo na versão online.');
   const reading = readDocumentHeader(rows.slice(0,index),filename);
-  const order_groups = !profile.fornecedor||profile.fornecedor==='PAYOT'?consecutiveOrders(body,headers,items,index):[];
+  const order_groups = !profile.fornecedor||profile.fornecedor==='PAYOT'?consecutiveOrders(body,headers,items,index,allowNameOnly):[];
   const form = formMetadata(rows.slice(0,index),reading);
   const metadata = order_groups.length ? form : orderMetadata(body, headers, mapping, form);
   if (!metadata.supplier && reading.fornecedor_identificado) metadata.supplier = reading.fornecedor_identificado;
@@ -294,13 +299,20 @@ export function parseRows(rows, columns = {}, filename = '',profile={},reference
 }
 
 const testerReferenceSheets = new Set(['produtostester','produtosnaotester']);
+function* payotShopTables(sheets) {
+  for (const source of sheets) {
+    for (const [index, row] of source.data.slice(0,40).entries()) {
+      if (!row.some(value => aliases.target_code.includes(normalized(value)) ||
+        aliases.ean.includes(normalized(value)) || aliases.description.includes(normalized(value)))) continue;
+      const shops = row.flatMap((header,column) => /^L\s*\d+\s+\S/i.test(clean(header)) ? [column] : []);
+      if (shops.length) { yield {source,index,row,shops}; break; }
+    }
+  }
+}
+
 function payotShopTable(sheets, profile, mapping) {
   if (profile.fornecedor !== 'PAYOT') return null;
-  for (const source of sheets.filter(sheet => ['', 'pedidoporloja'].includes(normalized(sheet.sheet)))) {
-    for (const [index, row] of source.data.slice(0,40).entries()) {
-      if (!row.some(value => normalized(value) === 'codigopayot')) continue;
-      const shops = row.flatMap((header,column) => /^L\s*\d+\s+\S/i.test(clean(header)) ? [column] : []);
-      if (!shops.length) continue;
+  for (const {source,index,row,shops} of payotShopTables(sheets.filter(sheet => ['', 'pedidoporloja'].includes(normalized(sheet.sheet))))) {
       const selected = mapping?.sale_qty;
       const quantityColumn = selected == null || selected === '' ? (shops.length === 1 ? shops[0] : -1) : Number(selected);
       if (!shops.includes(quantityColumn)) {
@@ -314,9 +326,70 @@ function payotShopTable(sheets, profile, mapping) {
       }
       return {profile:{...profile,aba:source.sheet,linha_cabecalho:index+1,colunas:{},leitura_automatica:false},
         mapping:{...mapping,sale_qty:quantityColumn}};
-    }
   }
   return null;
+}
+
+export async function readPurchaseWorkbook(file) {
+  if (!/\.xlsx$/i.test(file.name)) throw Error('Escolha uma planilha de pedidos em formato XLSX.');
+  if (file.size > 12 * 1024 * 1024) throw Error('A planilha de pedidos deve ter até 12 MB.');
+  const sheets = (await readWorkbook(file)).filter(({sheet}) => !testerReferenceSheets.has(normalized(sheet))
+    && !isBarcodeReferenceSheet(sheet));
+  const matrices = new Map([...payotShopTables(sheets)].map(table => [table.source,table]));
+  const name = file.name.replace(/\.xlsx$/i,'');
+  const orders = [];
+  const profile = {fornecedor:'PAYOT'};
+
+  function addOrders(parsed, sheet, shop = '', shopKey = '') {
+    const groups = parsed.order_groups.length ? parsed.order_groups : [{
+      ...parsed.metadata, reference:parsed.metadata.reference || [name,shopKey || sheet].filter(Boolean).join('-'),
+      rows:parsed.items.map(item => item.row),
+    }];
+    const byRow = new Map(parsed.items.map(item => [item.row,item]));
+    for (const group of groups) {
+      const selected = group.rows.map(row => byRow.get(row));
+      for (const [modality,quantityColumn] of [['normal','sale_qty'],['bonus','bonus_qty']]) {
+        const items = selected.filter(item => item[quantityColumn]).map(item => ({
+          ean:item.ean, source:item.source_code, description:item.description, qty:item[quantityColumn],
+          payotCode:item.target_code, payotIssue:item.pendencia_catalogo_payot,
+        }));
+        if (!items.length) continue;
+        orders.push({reference:group.reference, client:group.client_name || shop || '',
+          cnpj:group.cnpj || '', destination:shop || group.destination || '', city:'',uf:'',
+          orderDate:group.order_date || parsed.metadata.order_date || '',
+          deliveryDate:group.delivery_date || '', modality, items, spreadsheet:true});
+      }
+    }
+  }
+
+  for (const sheet of sheets) {
+    const matrix = matrices.get(sheet);
+    const index = matrix?.index ?? findHeader(sheet.data,profile);
+    if (index < 0) continue;
+    const header = sheet.data[index];
+    const table = header.map(normalized);
+    const rows = sheet.data.filter((row,line) => line <= index || row.length !== table.length ||
+      row.some((value,column) => normalized(value) !== table[column]));
+    for (const column of matrix?.shops ?? [null]) {
+      if (column !== null && !rows.slice(index+1).some(row => clean(row[column]) && Number(row[column]) !== 0)) continue;
+      const mapping = column === null ? {} : {sale_qty:column,bonus_qty:''};
+      const parsed = parseRows(rows,mapping,file.name,{...profile,linha_cabecalho:index+1},new Map(),{allowNameOnly:true});
+      const invalid = parsed.items.find(item => item.input_errors.length);
+      if (invalid) throw Error(`Aba “${sheet.sheet}”, linha ${invalid.row}: ${invalid.input_errors.join(' ')}`);
+      const shop = column === null ? '' : clean(header[column]);
+      const shopKey = column === null ? '' : `${sheet.sheet}-${column+1}-${shop}`;
+      addOrders(parsed,sheet.sheet,shop,shopKey);
+    }
+  }
+  if (!orders.length) throw Error('A planilha não mostrou pedidos com quantidades. Confira os cabeçalhos de produto e quantidade ou as colunas das lojas.');
+  const fileKeys = new Set(), repeated = new Set();
+  for (const order of orders) {
+    const key = JSON.stringify([order.reference,order.modality]);
+    if (fileKeys.has(key)) repeated.add(key);
+    fileKeys.add(key);
+  }
+  return orders.map((order,index) => repeated.has(JSON.stringify([order.reference,order.modality]))
+    ? {...order,fileSuffix:String(index+1)} : order);
 }
 
 export function parseWorkbook(sheets, mapping, filename = '',profile={}) {

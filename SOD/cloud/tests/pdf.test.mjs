@@ -4,7 +4,7 @@ import {unzipSync} from 'fflate';
 import ExcelJS from 'exceljs';
 import {readPurchasePages} from '../pdf-converter.mjs';
 import {orderSpreadsheet,orderArchive} from '../pdf-spreadsheet.mjs';
-import {parseFile} from '../spreadsheet.mjs';
+import {parseFile,readPurchaseWorkbook} from '../spreadsheet.mjs';
 import {analyzePayotCatalog,readPayotCatalogFile,reconcilePayotOrders} from '../payot-catalog.mjs';
 import {prepareOrders,validate,settingsDefaults} from '../business.mjs';
 const token=(text,x,y)=>({str:text,transform:[1,0,0,1,x,y]});
@@ -131,4 +131,66 @@ test('confere com o cadastro Payot por EAN e recusa códigos compartilhados',()=
  assert.match(matched.items[1].payotIssue,/não encontrado/);
  const [shared]=reconcilePayotOrders([order],[product,{...product,ean:itemB.ean}]);
  assert.ok(shared.items.every(item=>/mais de um EAN/.test(item.payotIssue)));
+});
+
+test('transforma uma matriz de 32 lojas, cruza os produtos e mantém quantidades e provadores',async()=>{
+ const workbook=new ExcelJS.Workbook();
+ const sheet=workbook.addWorksheet('Pedidos dezembro');
+ const shops=Array.from({length:32},(_,i)=>`L${i+1} Loja ${i+1}`);
+ sheet.addRows([
+  ['Descrição','EAN','Código Payot',...shops,'Total Geral'],
+  ['Pó compacto 20',itemA.ean,'48202',...shops.map(()=>12),384],
+  ['Pó compacto 30','7891234567802','',...shops.map(()=>6),192],
+  ['PV Base','','',...shops.map(()=>2),64],
+  ['Item fora de linha','','',...shops.map(()=>1),32],
+ ]);
+ const file=new File([await workbook.xlsx.writeBuffer()],'Pedidos de dezembro.xlsx');
+ const orders=await readPurchaseWorkbook(file);
+ assert.equal(orders.length,32);
+ assert.equal(orders[0].destination,shops[0]);
+ assert.equal(orders.at(-1).destination,shops.at(-1));
+ assert.deepEqual(orders[0].items.map(item=>item.qty),[12,6,2,1]);
+ const catalog={products:[
+  {normal_code:'48202',ean:itemA.ean,description:'Pó compacto 20'},
+  {normal_code:'48203',ean:itemB.ean,description:'Pó compacto 30'},
+  {normal_code:'55555',ean:'7891234567895',description:'PV Base'},
+ ]};
+ const reconciled=reconcilePayotOrders(orders,[],catalog);
+ assert.deepEqual(reconciled[0].items.map(item=>item.payotMatch),['código','nome','nome',undefined]);
+ assert.equal(reconciled[0].items[1].ean,itemB.ean);
+ assert.equal(reconciled[0].items[1].sourceEan,'7891234567802');
+ assert.match(reconciled[0].items[3].payotIssue,/não encontrado/);
+ assert.equal(Object.keys(unzipSync(await orderArchive(reconciled))).length,32);
+ const parsed=await parseFile({filename:'pedido.xlsx',content:Buffer.from(await orderSpreadsheet(reconciled[0])).toString('base64'),
+  perfil_leitura:{fornecedor:'PAYOT',leitura_automatica:true}});
+ assert.equal(parsed.items[2].is_tester,true);
+ assert.deepEqual(parsed.items.map(item=>item.sale_qty),[12,6,2,1]);
+ assert.equal(parsed.items[1].ean,itemB.ean);
+ assert.equal(parsed.order_groups[0].destination,'L1 Loja 1');
+});
+
+test('busca pelo nome exato só libera correspondência única para uma planilha',()=>{
+ const [order]=reconcilePayotOrders([{spreadsheet:true,items:[
+  {description:'Pó compacto',ean:'',qty:1},
+  {description:'Pó compacto 2',ean:'',qty:3},
+ ]}],[],{products:[
+  {normal_code:'10001',ean:itemA.ean,description:'Pó compacto'},
+  {normal_code:'10002',ean:itemB.ean,description:'Po compacto'},
+ ]});
+ assert.ok(order.items.every(item=>!item.payotCode));
+ assert.match(order.items[0].payotIssue,/mais de um/);
+ assert.match(order.items[1].payotIssue,/não encontrado/);
+});
+
+test('separa lojas com a mesma referência e reúne linhas intercaladas sem misturar quantidades',async()=>{
+ const workbook=new ExcelJS.Workbook();
+ workbook.addWorksheet('Pedidos').addRows([
+  ['Pedido','Cliente','Loja','Descrição','EAN','Quantidade'],
+  ['123','Cliente Teste','Loja A','Primeiro',itemA.ean,12],
+  ['123','Cliente Teste','Loja B','Segundo',itemB.ean,6],
+  ['123','Cliente Teste','Loja A','Terceiro',itemB.ean,15],
+ ]);
+ const orders=await readPurchaseWorkbook(new File([await workbook.xlsx.writeBuffer()],'Pedidos.xlsx'));
+ assert.deepEqual(orders.map(order=>[order.destination,order.items.map(item=>item.qty)]),[['Loja A',[12,15]],['Loja B',[6]]]);
+ assert.equal(Object.keys(unzipSync(await orderArchive(orders))).length,2);
 });
